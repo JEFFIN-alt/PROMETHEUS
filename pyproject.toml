@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=78"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prometheus-research"
+version = "0.1.0"
+description = "Hardware-aware model research: Victus Edition"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "torch==2.7.1+cu128",
+  "torchvision==0.22.1+cu128",
+  "numpy>=2.0,<3",
+  "psutil>=7,<8",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=9,<10"]
+
+[project.scripts]
+prometheus = "prometheus.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["prometheus*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = ["cuda: lightweight CUDA training (skipped only if unavailable)"]

@@ -1,0 +1,11 @@
+{
+  "dataset": "fashion_mnist",
+  "device": "cuda",
+  "epochs": 1,
+  "batch_size": 32,
+  "seed": 17,
+  "validation_fraction": 0.1,
+  "output_dir": "experiments/fashion-mnist-one-epoch",
+  "max_seconds": 600,
+  "download": false
+}

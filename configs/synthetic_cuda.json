@@ -1,0 +1,10 @@
+{
+  "dataset": "synthetic",
+  "device": "cuda",
+  "epochs": 1,
+  "synthetic_samples": 128,
+  "batch_size": 32,
+  "seed": 17,
+  "output_dir": "experiments/synthetic-cuda",
+  "max_seconds": 60
+}

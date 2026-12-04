@@ -1,0 +1,93 @@
+# M2-C implementation design | Engineering Review 015
+
+**Status:** proposed for engineering authorization. Baseline is the accepted M2-B commit `a95f4155faa47b6cc499f6b945b026b5dda89651`. This document specifies local, epoch-boundary recovery. M2-D owns the experimental demonstration of deterministic training resumption. Read alongside M2_DESIGN.md, M2_AMENDMENTS_002.md and the M2-B implementation design and report.
+
+## Entry points and authority
+
+An explicitly enabled local recovery policy lets the supervisor reconcile on startup and periodically while running. Scan only eligible run IDs in the configured repository, in bounded pages. Never launch a supervisor by installing the project. The operator can request inspection, pause, graceful shutdown or resumption of a paused run. The supervisor calls database-neutral claim, renew, request-stop, reconcile and continue operations. The repository owns SQL. The backend owns local process observation, exclusion and resource admission. The model, task and data adapters provide reconstruction and compatibility checks. Recovery takes no dependency on dataset names, accuracy, a GPU model or a remote service.
+
+SQLite remains authoritative for lifecycle, checkpoint visibility and lineage. Every authoritative open verifies both immutable files and their exact keys, lengths, digests, schema, registered scientific and resume contracts, metrics and attempt identity. A JSON reference, directory listing or timestamp cannot authorize training. Preserve M2-B operation identities, scientific v1 and its Git/source semantics, exact supported metric representation, registered selection rule, optimizer validation, atomic final completion and restricted loading.
+
+## Ownership, time and exclusion
+
+- Propose a configurable 5 s renewal interval, 30 s lease and 120 s progress warning. Require a lease longer than the renewal interval plus configured database retry allowance. Use a boot-scoped monotonic clock for deadlines and intervals. Record UTC for audit only. A new boot invalidates comparisons across monotonic origins.
+- Persist backend/host identity, boot ID, PID namespace identifier, PID and OS process start ticks, together with run, attempt, generation and role. The local Linux backend compares these with /proc; use a pidfd where supported to pin observations or deliver a shutdown request to the exact process. A matching PID alone is insufficient. Treat a host/namespace mismatch, unreadable identity or an unverifiable host after relocation as unknown. Establish same-host reboot only through a stable verified backend identity.
+- Hold the canonical per-run advisory lock throughout ownership. Open the stable lock inode without following links; never unlink or replace it. Avoid lock descriptor inheritance into loaders or unrelated subprocesses. All entry points, including fresh retries, honor that lock and the database generation. For compute, retain the existing backend order: try the required compute slot, then the run lock. Metadata-only reconciliation may take the run lock alone but must release it before acquiring a compute slot. All acquisitions are nonblocking with bounded backoff. Repeat the database preconditions after reacquisition.
+- Renewal uses a dedicated short transaction and connection, guarded by run, attempt, generation, role and owner credential. Persist an increasing sequence, monotonic timestamp, progress sequence, last completed boundary, current phase and cumulative usage. Exact heartbeat replay cannot extend the lease twice. Keep progress separate from heartbeat so a long kernel or hung loop remains observable. Perform no model/device calls on the renewal thread. A busy database gets bounded retries. A worker unable to establish ownership must quiesce at its next safe point; a stale generation cannot publish, finish or renew.
+- Expiry triggers investigation. A held lock or a live matching process vetoes takeover even when progress stops. Unknown liveness defers recovery. For an unclean loss require an acquired run lock plus positive evidence of death, PID reuse or verified same-host reboot. A fenced clean release is an alternative positive handoff. Never signal a PID on ambiguous evidence.
+
+## State machine
+
+Use an additive recovery control row to distinguish eligibility, recovery ownership and durable holds. Keep M2-B constrained lifecycle values in runs and attempts. RECOVERING below means INTERRUPTED plus a leased recovery operation. A hold carries a structured reason and can survive restarts. The old attempt remains historical.
+
+| From | Evidence or event | Atomic outcome |
+|---|---|---|
+| RUNNING | Fenced stop request | Persist reason and disposition; mark run and attempt INTERRUPTING. Reject the start of another epoch. |
+| RUNNING / INTERRUPTING | Proven worker loss, acquired lock, unchanged observations | End old attempt as INTERRUPTED, record measured and uncertain usage, retire its fence and reserve a recovery generation. |
+| INTERRUPTING | Worker reaches safe stop | Persist final usage, release ownership as INTERRUPTED, acknowledge request and then release locks. An operator pause sets a durable hold. |
+| INTERRUPTED + eligible | Due recovery, lock held, policy permits | Claim or re-claim recovery operation with fresh credential and generation. Record expected source attempt, progress revision and parent. |
+| RECOVERING | Verified continuation and sufficient budget | Finish operation with one successor attempt under the same run/repetition, fresh generation and private output directory. Mark both RUNNING. |
+| RECOVERING | Damage, ambiguity, unsupported state, budget or retry limit | Persist decision and evidence; leave run INTERRUPTED on hold. No automatic retry until conditions or operator disposition change. |
+| COMPLETED / CANCELLED / FAILED | Ordinary scan | Exclude from automatic resume. A committed final operation retains COMPLETED even if its reply or reference update was lost. Record any subsequent integrity issue separately. |
+
+**Safe interruption.** Signal handlers set a stop flag; the worker checks between batches, before intent and before the epoch transaction. Drop unfinished in-memory epoch work and charge it. If publication or final commit is in flight, let the atomic outcome decide and read its receipt before changing lifecycle. If the stop transaction wins first, do not bypass the existing RUNNING-only publication guard. If final commit wins, acknowledge the stop as already completed. Supervisor shutdown ceases dispatch, requests clean stops and renews during the bounded grace period. An unresponsive live worker stays excluded. Hard termination requires an explicit policy and verified process identity; a shutdown deadline alone cannot prove death.
+
+## Migration 3 proposal
+
+Append one checksummed migration through the existing exclusive migration lock, verified backup and rollback path. Keep migrations 1 and 2 byte-for-byte. Proposed additive records:
+
+| Record | Fields and constraints |
+|---|---|
+| Run recovery control | Run PK/FK, policy version and frozen limits, eligibility/hold reason, monotonic control revision, retry counters, next eligible time with clock origin, current recovery operation, optional stop request ID and requested disposition. |
+| Ownership lease | One current row per run for worker or reconciler. Include generation, owner reference/credential, process identity, clock origin, sequence, expiry, progress and usage high-water marks. Link workers to the exact run/attempt. Keep credentials out of files, events and operator output. |
+| Recovery operations | Stable ID unique for run, predecessor attempt/fence, expected progress revision and decision purpose. Canonical request/digest, recovery generation, decision, verified parent, evidence and unique successor attempt link. Preserve terminal records and audit events. |
+| Attempt lineage and usage | Composite same-run predecessor/successor links, predecessor checkpoint, starting epoch/step and execution/resume IDs. Per-attempt measured totals with units, uncertainty bounds and bound source. Unique closeout per attempt. |
+| Publication dispositions | Link operation to exact PREPARING checkpoint and predecessor fence. Persist observed stage, identities, conflict/abandonment reason and measured file evidence. Use the existing guarded PREPARING-to-ABORTED transition for resolved abandonment; prevent mutation of COMMITTED records. |
+
+Index eligible runs by due time and open leases by clock origin/expiry. Keep the unique live-attempt constraint; permit at most one unresolved recovery operation per run. Enforce same-run relationships, monotonic revisions and uniqueness in SQL where expressible. Make claim, administrative retry, publication and completion paths consult the new control/lease rules. Old workers must reject the newer schema. Back up a populated v2 fixture, migrate, reopen and check bytes, foreign keys, receipts and legacy reads. Historical attempts with no verifiable lease or cost evidence require explicit review; never backfill invented liveness or elapsed usage.
+
+## Transactions and restart protocol
+
+1. **Discover and reserve.** Read the run and receipt, then acquire exclusion and observe liveness outside any SQLite write transaction. In a short BEGIN IMMEDIATE re-read lifecycle, owner, fence, heartbeat sequence, progress revision and stop disposition. A changed observation cancels the decision. For proven loss, close the old attempt and reserve the recovery operation atomically. If acknowledgement is lost, look up the same operation before retrying.
+2. **Inspect.** Under recovery ownership, inspect only registered intent keys in a private canonical directory, using descriptor-relative no-follow access. Bounded reads, hash verification, resource inspection, provenance measurements and model reconstruction occur outside the write transaction. Renew the recovery lease while inspecting. Preserve ambiguous files and private temporaries. Never rewrite an immutable name.
+3. **Resolve intent and budget.** In a short fenced transaction recheck expected parent, revision, generation and exact predecessor intent. Write disposition, closeout and audit event once. A coordinator dying here resumes from durable operation state under a new recovery fence and the same operation ID. Accounting uses cumulative high-water marks or unique deltas; replay cannot charge twice.
+4. **Verify continuation.** Require the authoritative latest committed parent and retained best to resolve. Check run lineage, epoch and step ordering, original dataset/split/preprocessing/source, numerical runtime compatibility, task, selected factory and execution capabilities. Rebuild the registered model including buffers and supported optimizer, restore supported component state and both loader generators. Construct objects before restoring RNG; isolate any probes. Unsupported worker, sampler or transform RNG makes automatic continuation ineligible. Begin at latest.epoch + 1 with the prior global step, selection history, best pointer and original remaining epochs. Keep predecessor identity in its envelope; create new checkpoint identities only for new epochs.
+5. **Claim successor.** Acquire compute slot and run lock in the common order, revalidate admitted resources and recheck all prepared evidence including verified file identities. In one short transaction CAS recovery owner, run/control revision, expected progress and budget, create exactly one successor, install its lease, advance generation, mark RUNNING and finalize the operation. No batches before the commit is confirmed. On unknown commit outcome read back by operation ID before running or declaring failure. Create any private candidate output with exclusive names; unclaimed directories remain non-authoritative.
+6. **Publish normally.** Successor uses the M2-B protocol against the same run progress. Its first new checkpoint names the verified prior attempt's committed checkpoint as parent and its own attempt/fence as producer. Rebuild missing convenience views from committed SQLite state; failures here remain secondary. If a second crash occurs before the first successor epoch, recover again from the same committed parent with a new attempt and cumulative cost.
+
+## Reconciliation decisions
+
+| Observed state | Decision |
+|---|---|
+| Lock busy, owner live, or liveness unknown | Defer; record suspicion with rate limiting. No reassignment. |
+| Dead worker before intent, no committed epoch | Fresh genesis under the same run only if inputs/seed can be reconstructed, policy permits replay and all costs are bounded. Otherwise hold. |
+| PREPARING with no pair, a partial temp or checkpoint alone | After fencing, record abandonment and preserve bytes. Resume from verified committed progress or eligible genesis. Never select a temp by age. |
+| PREPARING with both files | Validate intent, parent, identities and bounded byte evidence. Proposed initial policy abandons and replays even a coherent pair: the old intent has no committed receipt, and a final pair alone lacks terminal probes. Record ABORTED and preserve the pair. Promotion would require a separately reviewed recovery commit with independent trustworthy payload evidence and all final checks. |
+| Contradictory pair, multiple competing intents, cross-run link or impossible progress | Hold for explicit investigation. Never pick a winner by timestamps. |
+| COMMITTED, stale aliases or lost reply | Resolve by operation ID and rehash both files. Repair derived views only; respect final completion. |
+| Missing/corrupt committed parent or best; missing ancestry evidence | Record the affected checkpoint ID and observed discrepancy. Keep pointers and immutable records; block automatic continuation. An older branch requires an explicit separate decision. |
+| Reconciler dies or DB remains unavailable | Do not train on uncertainty. Next eligible reconciler proves predecessor loss and reuses the durable operation. Terminal operation returns its previous decision. |
+
+## Cost, resource overhead and retry policy
+
+Freeze original time/epoch limits and operational recovery ceilings at registration or explicit admission. Charge work across all attempts, including discarded partial epochs and replay. Record setup, recovery verification and training time separately, and apply each to its defined budget; enforce a separate recovery overhead ceiling. Use elapsed monotonic deltas on a common boot, never sums of overlapping intervals. Clean shutdown records exact observed closeout. Last persisted usage after a crash is a lower bound. A verified supervisor observation or independently enforced deadline can supply an upper bound; lease timeout and cross-boot wall timestamps alone cannot. Admit only when the original limit minus cumulative conservative upper bounds permits further work. Unknown or exhausted budget holds the run. Recheck remaining allowance at batch boundaries.
+
+Propose a configurable initial ceiling of three automatic successors per run, persisted independently of the epoch count. Back off repeated loss at the same parent, with a configured cap; a supervisor restart must not reset either counter. Distinguish retriable contention from a newly consumed training attempt. Require operator disposition for repeated identical failures, incompatible execution, or uncertain resource costs.
+
+At a 5 s interval one active owner requests roughly 12 renewal writes per minute. Overwrite the current lease and keep durable events for transitions; avoid one permanent event per heartbeat. Recovery reads at least the sizes of distinct latest/best artifacts plus manifests; verify a shared pointer once within that inspection, and reverify on each subsequent authoritative open. Hash streaming remains bounded. Account for reconstruction RSS, database journal space and accumulated orphan bytes. Use configured hardware profiles, storage reserves and compute slots without raising limits. Measure write latency, contention, verification time, storage growth and peak RSS on a bounded fixture before approving defaults. These are design estimates.
+
+## Regression and acceptance plan
+
+| Fixture or fault injection | Required observable result |
+|---|---|
+| Two supervisors and a worker race on start, expiry and successor claim | One current owner and at most one active training attempt. Old token/fence cannot renew, commit an epoch or finish. Independent SQL reader sees atomic transitions. |
+| PID reuse, namespace mismatch, host relocation, reboot, stopped-but-live worker, long kernel, clock regression and busy database | Each case follows the identity/lock matrix. A missed renewal alone never dispatches a duplicate. |
+| Child exits at each M2-B file/transaction window, at genesis and after established progress | Exact prior receipt remains authoritative. Pending evidence is classified once, preserved and replayed only when eligible. No duplicate metrics. |
+| Kill reconciler after reservation, inspection, disposition, successor insertion and commit-before-reply | Restart converges on one disposition, one cost closeout and at most one successor per operation. No worker starts on uncertain ack. |
+| Damage either committed file, forge an alias, alter split/source, change optimizer mapping, selection or runtime | Fail closed, maintain pointer history, expose reason; exercise retained best distinct from latest. |
+| Signal before intent, during serialization, inside final transaction and after commit | No partial epoch or false failure. Durable pause survives supervisor restart. A completed run stays completed. |
+| Repeated loss at same parent, budget exhaustion, unknown cross-boot usage, full disk, lock contention | Costs accumulate without duplication, ceilings survive restart, no automatic deletion or unbounded restart loop. |
+| v2 migration succeeds/fails partway; historical running and completed attempts | Verified backup and rollback, historical receipts intact, old-schema clients fenced and no automatic takeover from fabricated evidence. |
+| Bounded CPU and available CUDA worker resume from a verified parent | Verify epoch/step, lineage, budgets, restored components, unchanged prior best on a tie and final atomic completion. Exercise a task-neutral metric fixture and explicit unsupported-state refusal. |
+
+Retain the 255 accepted regressions. M2-C acceptance demonstrates correct recovery decisions and continuation on the declared profiles. M2-D separately compares uninterrupted and interrupted sample order, optimizer state, buffers, parameters and metrics under defined deterministic conditions. Approval is requested only for review of this design.
