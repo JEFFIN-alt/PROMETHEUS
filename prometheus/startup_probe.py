@@ -12,6 +12,12 @@ from uuid import uuid4
 from . import experiment_a as a, gpu_scope, native_runtime
 
 
+def check_container(sample, expected):
+    if (sample["available"] < 1<<30 or sample["events"] != expected["events"]
+            or sample["limits"] != expected["limits"]):
+        raise RuntimeError("HOLD: container reserve, pressure, OOM counters or limits changed")
+
+
 def measure(directory, token, baseline):
     scope = gpu_scope.inherited_slot(a.EXPERIMENTS)
     if scope["reservation"] != token:
@@ -32,6 +38,34 @@ def measure(directory, token, baseline):
     tree_peak = 0
     stop = threading.Event()
     ready = threading.Event()
+    pressure_ready = threading.Event()
+    pressure_minimum = baseline
+
+    def watch_pressure():
+        nonlocal pressure_minimum
+        expected = native_runtime.contract()
+        previous = time.monotonic()
+        while not stop.is_set():
+            try:
+                sample = native_runtime.host_sample()
+                check_container(sample,expected)
+                pressure_minimum = min(pressure_minimum,sample["available"])
+                now = time.monotonic()
+                if now-previous > 1:
+                    raise RuntimeError("HOLD: container telemetry gap exceeded one second")
+                previous = now
+                pressure_ready.set()
+            except Exception as error:
+                try:
+                    gpu_scope.persist(directory/"container-rejection.json",{"reason":str(error)})
+                finally:
+                    os._exit(74)
+            stop.wait(0.2)
+
+    pressure_thread = None
+    if native_runtime.kaggle_probe():
+        pressure_thread = threading.Thread(target=watch_pressure,daemon=True)
+        pressure_thread.start()
 
     def monitor():
         nonlocal minimum, tree_peak
@@ -57,7 +91,7 @@ def measure(directory, token, baseline):
     thread = threading.Thread(target=monitor,daemon=True)
     thread.start()
     try:
-        if not ready.wait(8):
+        if not ready.wait(8) or (pressure_thread and not pressure_ready.wait(1)):
             raise RuntimeError("HOLD: startup monitor unavailable")
         os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         import torch
@@ -95,8 +129,10 @@ def measure(directory, token, baseline):
     finally:
         stop.set()
         thread.join()
+        if pressure_thread:
+            pressure_thread.join()
     gpu_scope.persist(directory/"measurement.json",dict(token=token,baseline_bytes=baseline,
-        minimum_bytes=min(minimum,final_available),
+        minimum_bytes=min(minimum,pressure_minimum,final_available),
         worker_tree_rss_peak_sampled_bytes=tree_peak,
         gpu_peak_allocated_bytes=torch.cuda.max_memory_allocated(),
         gpu_peak_reserved_bytes=torch.cuda.max_memory_reserved(),

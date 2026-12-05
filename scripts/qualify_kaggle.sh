@@ -16,7 +16,7 @@ runtime.validate_host("kaggle-t4", platform.release(), Path("/kaggle/working").i
 import torch, torchvision, optuna, psutil, numpy, pytest
 versions = {p:version(p) for p in ("torch","torchvision","optuna","psutil","numpy","pytest")}
 print(json.dumps(dict(packages=versions, python=sys.version, sqlite=sqlite3.sqlite_version,
-                      resources=runtime.host_sample()), indent=2))
+                      qualification="CPU software only", gpu_admission="unevaluated"), indent=2))
 if versions["optuna"] != "5.1.0":
     raise SystemExit("TPE qualification requires Optuna 5.1.0")
 PY

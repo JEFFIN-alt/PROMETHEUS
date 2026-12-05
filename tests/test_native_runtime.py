@@ -64,6 +64,36 @@ def test_hidden_cgroup_ancestors_block_qualification(monkeypatch):
         native.group_location()
 
 
+@pytest.mark.parametrize("visible", ["memory.max","cpu.max"])
+def test_kaggle_root_limits_do_not_prove_ancestor_headroom(monkeypatch,visible):
+    files = {"/proc/self/cgroup":"0::/\n",
+             "/proc/self/mountinfo":"10 1 0:2 / /sys/fs/cgroup ro - cgroup2 cgroup rw,nsdelegate\n"}
+    monkeypatch.setattr(Path,"read_text",lambda path:files[str(path)])
+    monkeypatch.setattr(Path,"exists",lambda path:path.name==visible)
+    with pytest.raises(RuntimeError,match="ancestor"):
+        native.group_location()
+
+
+def test_kaggle_cpu_launcher_independent_of_resource_admission(tmp_path):
+    # Run the real preflight, replacing only host detection and the recursive pytest call.
+    (tmp_path/"sitecustomize.py").write_text(
+        "import os\nfrom prometheus import native_runtime as n\n"
+        "assert os.environ['CUDA_VISIBLE_DEVICES']=='-1'\n"
+        "n.validate_host=lambda *args: None\n"
+        "def unavailable(): raise RuntimeError('hidden ancestors')\n"
+        "n.host_sample=unavailable\n")
+    wrapper = tmp_path/"python"
+    wrapper.write_text('#!/bin/bash\nif [[ "$*" == "-B -m pytest -q -p no:cacheprovider -m not cuda tests" ]]; then '
+                       'echo CPU_SUITE_SELECTED; exit 0; fi\nexec "$TEST_PYTHON" "$@"\n')
+    wrapper.chmod(0o700)
+    env = dict(os.environ,TEST_PYTHON=sys.executable,PATH=str(tmp_path)+":"+os.environ["PATH"],
+               PYTHONPATH=os.pathsep.join((str(tmp_path),str(native.PROJECT))))
+    result = subprocess.run(["bash","scripts/qualify_kaggle.sh","cpu"],cwd=native.PROJECT,
+                            env=env,text=True,capture_output=True,timeout=60,check=True)
+    assert '"gpu_admission": "unevaluated"' in result.stdout
+    assert "CPU_SUITE_SELECTED" in result.stdout
+
+
 @pytest.mark.parametrize("name,release,kaggle", [
     ("victus-wsl2","microsoft-standard-WSL2",False), ("native-linux","6.18",False),
     ("kaggle-t4","6.18",True)])
@@ -105,6 +135,45 @@ def destination(monkeypatch):
     monkeypatch.setenv("PROMETHEUS_NATIVE_CONTRACT",json.dumps(expected))
     monkeypatch.setattr(native,"gpu_sample",lambda *_:gpu())
     return expected
+
+
+@pytest.mark.parametrize("profile,op,allowed",[
+    ("kaggle-t4","probe",True),("kaggle-t4","run",False),("native-linux","probe",False)])
+def test_kaggle_probe_namespace_scope(monkeypatch,profile,op,allowed):
+    monkeypatch.setenv("PROMETHEUS_PROFILE",profile)
+    monkeypatch.setenv("PROMETHEUS_NATIVE_OPERATION",op)
+    files={"/proc/self/cgroup":"0::/","/proc/self/mountinfo":
+           "10 1 0:2 / /sys/fs/cgroup ro - cgroup2 cgroup rw,nsdelegate",
+           "/sys/fs/cgroup/cgroup.procs":str(os.getpid())}
+    monkeypatch.setattr(Path,"read_text",lambda path:files[str(path)])
+    monkeypatch.setattr(Path,"exists",lambda path:path.name=="memory.max")
+    if allowed:
+        assert native.group_location()==(Path("/sys/fs/cgroup"),)*2
+    else:
+        with pytest.raises(RuntimeError,match="ancestor"):
+            native.group_location()
+
+
+def test_kaggle_probe_container_pressure(hierarchy,tmp_path,monkeypatch):
+    monkeypatch.setenv("PROMETHEUS_PROFILE","kaggle-t4")
+    monkeypatch.setenv("PROMETHEUS_NATIVE_OPERATION","probe")
+    root=hierarchy["leaf"]
+    hierarchy["root"]=root
+    (root/"cpu.max").write_text("400000 100000")
+    sample=lambda: native.linux_sample(tmp_path,**hierarchy)
+    expected=sample()
+    assert expected["available"]==7*GIB and expected["limits"]["ancestor_limits"]=="unverified"
+    startup_probe.check_container(sample(),expected)
+    (root/"memory.pressure").write_text("full avg10=0.0 total=1")
+    with pytest.raises(RuntimeError,match="pressure"):
+        startup_probe.check_container(sample(),expected)
+    (root/"memory.max").write_text("max")
+    with pytest.raises(ValueError,match="Finite"):
+        sample()
+    (root/"memory.max").write_text(str(8*GIB))
+    (root/"cpu.max").write_text("max 100000")
+    with pytest.raises(ValueError,match="Finite"):
+        sample()
 
 
 def test_logical_device_verification(destination):

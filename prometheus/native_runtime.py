@@ -39,6 +39,10 @@ def validate_host(name, release, kaggle, project):
         raise RuntimeError("HOLD: use the canonical Kaggle checkout and GPU slot")
 
 
+def kaggle_probe():
+    return profile()=="kaggle-t4" and os.environ.get("PROMETHEUS_NATIVE_OPERATION")=="probe"
+
+
 def group_location():
     membership = Path("/proc/self/cgroup").read_text().splitlines()
     if len(membership) != 1 or not membership[0].startswith("0::/"):
@@ -50,8 +54,11 @@ def group_location():
         raise RuntimeError("HOLD: ambiguous cgroup mount")
     root = Path(mounts[0][4])
     mount_group = Path(mounts[0][3])
-    if mount_group != Path("/") or (root / "cgroup.type").exists():
-        raise RuntimeError("HOLD: ancestor cgroup limits hidden by the mount or namespace")
+    if mount_group != Path("/") or any((root / name).exists()
+                                       for name in ("cgroup.type","memory.max","cpu.max")):
+        if not (kaggle_probe() and group == mount_group == Path("/")
+                and "ro" in mounts[0][5].split(",") and "nsdelegate" in mounts[0][-1].split(",")):
+            raise RuntimeError("HOLD: ancestor cgroup limits hidden by the mount or namespace")
     leaf = root / group.relative_to("/")
     if str(os.getpid()) not in (leaf / "cgroup.procs").read_text().splitlines():
         raise RuntimeError("HOLD: cgroup membership cannot be verified")
@@ -74,10 +81,15 @@ def linux_sample(disk, *, root, leaf, proc, affinity):
         raise ValueError("Invalid Linux resource telemetry")
     available = number(raw) * 1024
     threads = affinity
-    if not {"cpu","memory"}.issubset((root / "cgroup.controllers").read_text().split()):
+    bounded = kaggle_probe() and leaf == root
+    if not bounded and not {"cpu","memory"}.issubset((root / "cgroup.controllers").read_text().split()):
         raise RuntimeError("HOLD: required cgroup controllers are unavailable")
     events = {"host_oom_kill": number(key_values(proc / "vmstat")["oom_kill"])}
     limits = {"affinity_cpus":affinity}
+    if bounded:
+        limits["ancestor_limits"] = "unverified"
+        if not (root / "memory.max").is_file():
+            raise ValueError("Finite container memory limit required")
     group = leaf
     while True:
         # Only the actual hierarchy root lacks cgroup.type and per-group limits.
@@ -86,12 +98,16 @@ def linux_sample(disk, *, root, leaf, proc, affinity):
             for filename in ("memory.high", "memory.max"):
                 limit = (group / filename).read_text().strip()
                 limits[f"{group}:{filename}"] = limit
+                if bounded and filename=="memory.max" and limit=="max":
+                    raise ValueError("Finite container memory limit required")
                 if limit != "max":
                     available = min(available, max(0, number(limit) - current))
             counters = key_values(group / "memory.events")
             for key in ("oom", "oom_kill"):
                 events[f"{group}:{key}"] = number(counters[key])
             quota, period = (group / "cpu.max").read_text().split()
+            if bounded and quota=="max":
+                raise ValueError("Finite container CPU quota required")
             limits[f"{group}:cpu.max"] = [quota,period]
             period = number(period)
             if period == 0 or (quota != "max" and number(quota) == 0):
@@ -104,9 +120,13 @@ def linux_sample(disk, *, root, leaf, proc, affinity):
             break
         group = group.parent
     pressure_path = leaf / "memory.pressure"
-    if leaf == root and not pressure_path.exists():
+    if not bounded and leaf == root and not pressure_path.exists():
         pressure_path = proc / "pressure/memory"
     pressure = pressure_path.read_text().splitlines()
+    if kaggle_probe():
+        full, = [line for line in pressure if line.startswith("full ")]
+        total, = [word[6:] for word in full.split() if word.startswith("total=")]
+        events["memory_full_stall_us"] = number(total)
     if not any(line.startswith("full ") and "total=" in line for line in pressure):
         raise ValueError("Missing memory pressure telemetry")
     return dict(available=available, cpu_threads=min(4, threads), events=events, limits=limits,
@@ -223,6 +243,7 @@ def main():
         parser.error("a probe uses its own identity")
     os.environ["PROMETHEUS_A_LAUNCH_MS"] = str(time.time_ns()//1_000_000)
     os.environ["PROMETHEUS_PROFILE"] = args.profile
+    os.environ["PROMETHEUS_NATIVE_OPERATION"] = args.operation
     select_uuid(args.gpu_uuid)
     identity = destination()
     os.environ["PROMETHEUS_NATIVE_CONTRACT"] = json.dumps(identity, sort_keys=True)
