@@ -116,7 +116,10 @@ def probe_profile():
 
 
 def startup_admission():
-    path = probe_profile()
+    return admit_profile(probe_profile())
+
+
+def admit_profile(path):
     if not path.is_file():
         raise RuntimeError("Verified CUDA startup measurement required")
     raw = gpu_scope.read_bytes(path)
@@ -535,6 +538,8 @@ def campaign(paused=None):
 
 
 if __name__=="__main__":
+    if native_runtime.kaggle_probe() or native_runtime.bounded_training():
+        raise RuntimeError("HOLD: probe policy cannot dispatch training")
     native_runtime.validate_host(native_runtime.profile(),os.uname().release,
                                  Path("/kaggle/working").is_dir(),PROJECT)
     if sys.argv[1:]==["run"]:

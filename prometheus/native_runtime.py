@@ -43,6 +43,13 @@ def kaggle_probe():
     return profile()=="kaggle-t4" and os.environ.get("PROMETHEUS_NATIVE_OPERATION")=="probe"
 
 
+def bounded_training():
+    return profile()=="kaggle-t4" and os.environ.get("PROMETHEUS_NATIVE_OPERATION")=="bounded-training"
+
+
+def container_telemetry():
+    return kaggle_probe() or bounded_training()
+
 def group_location():
     membership = Path("/proc/self/cgroup").read_text().splitlines()
     if len(membership) != 1 or not membership[0].startswith("0::/"):
@@ -56,7 +63,7 @@ def group_location():
     mount_group = Path(mounts[0][3])
     if mount_group != Path("/") or any((root / name).exists()
                                        for name in ("cgroup.type","memory.max","cpu.max")):
-        if not (kaggle_probe() and group == mount_group == Path("/")
+        if not (container_telemetry() and group == mount_group == Path("/")
                 and "ro" in mounts[0][5].split(",") and "nsdelegate" in mounts[0][-1].split(",")):
             raise RuntimeError("HOLD: ancestor cgroup limits hidden by the mount or namespace")
     leaf = root / group.relative_to("/")
@@ -81,7 +88,7 @@ def linux_sample(disk, *, root, leaf, proc, affinity):
         raise ValueError("Invalid Linux resource telemetry")
     available = number(raw) * 1024
     threads = affinity
-    bounded = kaggle_probe() and leaf == root
+    bounded = container_telemetry() and leaf == root
     if not bounded and not {"cpu","memory"}.issubset((root / "cgroup.controllers").read_text().split()):
         raise RuntimeError("HOLD: required cgroup controllers are unavailable")
     events = {"host_oom_kill": number(key_values(proc / "vmstat")["oom_kill"])}
@@ -123,7 +130,7 @@ def linux_sample(disk, *, root, leaf, proc, affinity):
     if not bounded and leaf == root and not pressure_path.exists():
         pressure_path = proc / "pressure/memory"
     pressure = pressure_path.read_text().splitlines()
-    if kaggle_probe():
+    if container_telemetry():
         full, = [line for line in pressure if line.startswith("full ")]
         total, = [word[6:] for word in full.split() if word.startswith("total=")]
         events["memory_full_stall_us"] = number(total)
