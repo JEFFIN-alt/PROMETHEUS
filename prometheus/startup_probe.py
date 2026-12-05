@@ -1,4 +1,5 @@
 """One bounded, training-free startup measurement under the real R1 GPU slot."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,17 +9,29 @@ import threading
 import time
 from uuid import uuid4
 
-from . import experiment_a as a, gpu_scope
+from . import experiment_a as a, gpu_scope, native_runtime
 
 
 def measure(directory, token, baseline):
-    if gpu_scope.inherited_slot(a.EXPERIMENTS)["reservation"] != token:
+    scope = gpu_scope.inherited_slot(a.EXPERIMENTS)
+    if scope["reservation"] != token:
         raise RuntimeError("Probe reservation mismatch")
+    native = native_runtime.profile() != "victus-wsl2"
+    binding = {}
+    if native:
+        native_runtime.validate_contract()
+        if scope.get("runtime") != native_runtime.signature():
+            raise RuntimeError("HOLD: probe reservation destination mismatch")
+        raw = gpu_scope.read_bytes(a.EXPERIMENTS/".gpu-training.lock")
+        binding = dict(destination=native_runtime.contract(),
+                       reservation_sha256=hashlib.sha256(raw).hexdigest())
+    a.host_memory(1024*a.MIB,directory=directory)
     minimum = baseline
     import psutil
     worker = psutil.Process()
     tree_peak = 0
     stop = threading.Event()
+    ready = threading.Event()
 
     def monitor():
         nonlocal minimum, tree_peak
@@ -32,6 +45,7 @@ def measure(directory, token, baseline):
                     except psutil.NoSuchProcess:
                         continue
                 tree_peak = max(tree_peak,rss)
+                ready.set()
             except Exception as error:
                 try:
                     gpu_scope.persist(directory/"rejection.json",
@@ -43,11 +57,14 @@ def measure(directory, token, baseline):
     thread = threading.Thread(target=monitor,daemon=True)
     thread.start()
     try:
+        if not ready.wait(8):
+            raise RuntimeError("HOLD: startup monitor unavailable")
         os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         import torch
+        if native:
+            torch.set_num_threads(native_runtime.contract()["cpu_threads"])
         torch.cuda.init()
-        if "RTX 2050" not in torch.cuda.get_device_name():
-            raise RuntimeError("Unexpected probe device")
+        native_runtime.verify_cuda(torch.cuda)
         # Match the real worker's imports and exercise the two full-pool pilot models.
         from .engine import trainer
         from .calibration_data import CalibrationFashion
@@ -61,10 +78,12 @@ def measure(directory, token, baseline):
                 model = resolve_model(family).factory(cfg,configured_input(cfg),numeric_targets(cfg)).cuda().eval()
                 model(x)
                 torch.cuda.synchronize()
+                if native and torch.cuda.max_memory_reserved() > 3584*a.MIB:
+                    raise RuntimeError("HOLD: startup probe exceeded GPU memory ceiling")
         # Await a host update taken after GPU initialization while allocations are live.
         completed = time.time()
         for _ in range(40):
-            if a.read(directory/".experiment-a-host.json")["utc"] > completed:
+            if native or a.read(directory/".experiment-a-host.json")["utc"] > completed:
                 final_available = a.host_memory(directory=directory)
                 break
             time.sleep(0.25)
@@ -81,15 +100,25 @@ def measure(directory, token, baseline):
         worker_tree_rss_peak_sampled_bytes=tree_peak,
         gpu_peak_allocated_bytes=torch.cuda.max_memory_allocated(),
         gpu_peak_reserved_bytes=torch.cuda.max_memory_reserved(),
-        rss_peak_bytes=1024*resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+        rss_peak_bytes=1024*resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        **binding, **({"final_telemetry":a.native_memory()} if native else {})))
 
 
 def probe(directory):
     slot = a.EXPERIMENTS/".gpu-training.lock"
     if slot.exists() and gpu_scope.read_bytes(slot):
         raise RuntimeError("HOLD: existing GPU reservation blocks startup probe")
+    native = native_runtime.profile() != "victus-wsl2"
+    if native:
+        native_runtime.validate_contract()
     profile = a.probe_profile()
     if profile.exists():
+        raw = gpu_scope.read_bytes(profile)
+        cached = json.loads(raw)
+        proof = a.read(gpu_scope.receipt_path(a.EXPERIMENTS,cached["token"],"closeout"))
+        a.measured_headroom(cached,proof,raw)
+        if native:
+            a.startup_admission()
         print(profile.read_text())
         return
     try:
@@ -101,25 +130,35 @@ def probe(directory):
     record = dict(reservation=token,start_ns=gpu_scope.clock(),
                   output=str(directory.relative_to(a.PROJECT)),
                   memory_root=str((directory/"memory").relative_to(a.PROJECT)))
+    if native:
+        record["runtime"] = native_runtime.signature()
     with gpu_scope.reservation(a.EXPERIMENTS,"cuda",record) as handle:
         gpu_scope.supervise(a.EXPERIMENTS,handle,[sys.executable,"-B","-m",__spec__.name,"measure"],
-                            json.dumps([str(directory),token,baseline]).encode(),90)
-    result = a.read(directory/"measurement.json")
+                            json.dumps([str(directory),token,baseline]).encode(),90,
+                            measurement=directory/"measurement.json")
+    raw = gpu_scope.read_bytes(directory/"measurement.json")
+    result = json.loads(raw)
     proof = a.read(gpu_scope.receipt_path(a.EXPERIMENTS,token,"closeout"))
+    a.measured_headroom(result,proof,raw)
+    if native and (result.get("destination")!=native_runtime.contract() or
+                   result["reservation_sha256"]!=proof["reservation_sha256"]):
+        raise RuntimeError("HOLD: probe receipt differs from worker destination or reservation")
     if (proof["reservation"]!=token or proof["status"]!=0 or
             proof["scope"]!="linux_subreaper_echild_v1" or gpu_scope.read_bytes(slot)):
         raise RuntimeError("Cannot confirm successful startup closeout and empty slot")
     gpu_scope.persist(profile,result)
     print(json.dumps(result))
     print("Worker exited; descendants reaped; GPU slot released.")
-    print("Observed Windows RAM drop MiB:",(baseline-result["minimum_bytes"])/a.MIB)
-    print("Admission headroom above 1 GiB reserve (MiB):",256+max(result["rss_peak_bytes"],
-          baseline-result["minimum_bytes"])/a.MIB)
-    print("Required admission MiB:",1024+256+max(result["rss_peak_bytes"],
-          baseline-result["minimum_bytes"])/a.MIB)
+    drop = baseline-result["minimum_bytes"]
+    headroom = 256+max(result["rss_peak_bytes"],result["worker_tree_rss_peak_sampled_bytes"],drop)/a.MIB
+    print("Observed available RAM drop MiB:",drop/a.MIB)
+    print("Admission headroom above 1 GiB reserve (MiB):",headroom)
+    print("Required admission MiB:",1024+headroom)
 
 
 if __name__ == "__main__":
+    native_runtime.validate_host(native_runtime.profile(),os.uname().release,
+                                 Path("/kaggle/working").is_dir(),a.PROJECT)
     if sys.argv[1:]==["measure"]:
         directory,token,baseline = json.load(sys.stdin)
         measure(Path(directory),token,baseline)

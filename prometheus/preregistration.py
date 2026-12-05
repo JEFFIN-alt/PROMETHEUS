@@ -10,7 +10,7 @@ from pathlib import Path
 import stat
 
 from . import gpu_scope
-from .config import PROJECT_ROOT
+from .native_runtime import PROJECT as PROJECT_ROOT
 
 
 def require(condition, message):

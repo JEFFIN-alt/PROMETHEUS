@@ -75,7 +75,7 @@ def read_bytes(path):
         return raw
 
 
-def supervise(directory, handle, command, request, limit):
+def supervise(directory, handle, command, request, limit, *, measurement=None):
     """Return only on successful exit and positive scope closure. Caller owns flock."""
     subreaper()
     if not quiescent():
@@ -108,6 +108,11 @@ def supervise(directory, handle, command, request, limit):
     proof = {"reservation_sha256": identity, "reservation": token, "worker_pid": worker.pid,
              "status": status, "upper_ns": end - record["start_ns"], "boot_id": record["boot_id"],
              "start_ns": record["start_ns"], "end_ns": end, "scope": "linux_subreaper_echild_v1"}
+    if measurement is not None and status == 0:
+        raw_measurement = read_bytes(measurement)
+        if json.loads(raw_measurement)["token"] != token:
+            raise RuntimeError("HOLD: measurement reservation mismatch")
+        proof["measurement_sha256"] = hashlib.sha256(raw_measurement).hexdigest()
     persist(receipt_path(directory, token, "closeout"), proof)
     if status:
         raise RuntimeError(f"HOLD: GPU worker exited {status}; bounded charge recorded for {token}")

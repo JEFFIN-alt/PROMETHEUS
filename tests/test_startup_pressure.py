@@ -1,4 +1,8 @@
+import hashlib
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -24,9 +28,11 @@ def test_startup_headroom(tmp_path,monkeypatch,drop,rss):
     monkeypatch.setattr(a.time,"time",lambda:100)
     token="a"*32
     (tmp_path/"profile").write_text(json.dumps(dict(token=token,baseline_bytes=3000*a.MIB,
-        minimum_bytes=(3000-drop)*a.MIB,rss_peak_bytes=rss*a.MIB)))
+        minimum_bytes=(3000-drop)*a.MIB,rss_peak_bytes=rss*a.MIB,
+        worker_tree_rss_peak_sampled_bytes=rss*a.MIB)))
     a.gpu_scope.receipt_path(tmp_path,token,"closeout").write_text(json.dumps(dict(
-        status=0,boot_id=a.gpu_scope.boot(),reservation=token,scope="linux_subreaper_echild_v1")))
+        status=0,boot_id=a.gpu_scope.boot(),reservation=token,scope="linux_subreaper_echild_v1",
+        measurement_sha256=hashlib.sha256((tmp_path/"profile").read_bytes()).hexdigest())))
     required=(1024+800+256)*a.MIB
     sample=dict(utc=100,available=required-1,on_ac=True,thermal=3)
     path=tmp_path/".experiment-a-host.json"
@@ -37,6 +43,52 @@ def test_startup_headroom(tmp_path,monkeypatch,drop,rss):
     sample["available"]=required
     path.write_text(json.dumps(sample))
     assert a.startup_admission()==required
+
+
+@pytest.mark.parametrize("field",["baseline_bytes","minimum_bytes","rss_peak_bytes",
+                                  "worker_tree_rss_peak_sampled_bytes"])
+def test_changed_or_missing_measurement(field):
+    original = dict(baseline_bytes=3<<30,minimum_bytes=2<<30,rss_peak_bytes=100,
+                    worker_tree_rss_peak_sampled_bytes=150)
+    receipt = {"measurement_sha256":hashlib.sha256(json.dumps(original).encode()).hexdigest()}
+    for modified in (dict(original,**{field:1}),{k:v for k,v in original.items() if k!=field}):
+        with pytest.raises(RuntimeError,match="unauthenticated"):
+            a.measured_headroom(modified,receipt,json.dumps(modified).encode())
+    for bad in ({k:v for k,v in original.items() if k!=field}, dict(original,baseline_bytes=1)):
+        raw = json.dumps(bad).encode()
+        with pytest.raises(RuntimeError,match="Invalid"):
+            a.measured_headroom(bad,{"measurement_sha256":hashlib.sha256(raw).hexdigest()},raw)
+
+
+def test_probe_entry_admits_and_monitors_before_import(tmp_path):
+    code = r"""
+import io,json,runpy,sys,threading
+events = []
+class StopAtTorch:
+    def find_spec(self, fullname, *args):
+        if fullname == "torch":
+            assert events[:2] == ["admit","sample"], events
+            raise SystemExit(42)
+sys.meta_path.insert(0,StopAtTorch())
+from prometheus import experiment_a as a, native_runtime, gpu_scope
+native_runtime.validate_host = lambda *args: None
+gpu_scope.inherited_slot = lambda *_: {"reservation":"test"}
+def memory(headroom=0, **kwargs):
+    if headroom:
+        assert headroom == 1024*a.MIB
+        events.append("admit")
+    else:
+        assert threading.current_thread() is not threading.main_thread()
+        events.append("sample")
+    return 4<<30
+a.host_memory = memory
+sys.stdin = io.StringIO(json.dumps([sys.argv[1],"test",4<<30]))
+sys.argv = ["prometheus.startup_probe","measure"]
+runpy.run_module("prometheus.startup_probe",run_name="__main__")
+"""
+    result = subprocess.run([sys.executable,"-B","-c",code,str(tmp_path)],timeout=20,
+                            env=dict(os.environ,CUDA_VISIBLE_DEVICES="-1",PROMETHEUS_PROFILE="victus-wsl2"))
+    assert result.returncode==42
 
 
 def test_probe_respects_reservation(tmp_path,monkeypatch):

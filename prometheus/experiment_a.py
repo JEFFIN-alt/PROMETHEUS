@@ -15,13 +15,13 @@ import sys
 import time
 from uuid import uuid4
 
-from . import gpu_scope
+from . import gpu_scope, native_runtime
 from .retirement import guard as guard_retired
 from .calibration_scores import PANEL, evaluate, nominate, schedule
 
 PROJECT = Path(__file__).resolve().parents[1]
 EXPERIMENTS = PROJECT / "experiments"
-ROOT = EXPERIMENTS / "experiment-a"
+ROOT = native_runtime.campaign_path(EXPERIMENTS)
 MEMORY = ROOT / "memory"
 MIB = 1 << 20
 CAP = 1024*MIB
@@ -65,6 +65,8 @@ class HostPressure(RuntimeError):
 
 
 def host_memory(headroom=0, *, directory=None):
+    if native_runtime.profile() != "victus-wsl2":
+        return native_memory(headroom)["available"]
     sample = read((directory or EXPERIMENTS) / ".experiment-a-host.json")
     observed = time.time()
     age = observed-sample["utc"]
@@ -82,24 +84,68 @@ def host_memory(headroom=0, *, directory=None):
     raise HostPressure(reason,sample,observed,age,required)
 
 
+def native_memory(headroom=0):
+    started = time.monotonic()
+    sample = {}
+    required = (1<<30) + headroom
+    try:
+        sample = native_runtime.runtime_sample()
+        expected = native_runtime.contract()
+        if (expected["profile"] != native_runtime.profile()
+                or any(sample["gpu"][k] != v for k,v in expected["gpu"].items())
+                or sample["events"] != expected["events"]
+                or sample["limits"] != expected["limits"]
+                or sample["cpu_threads"] != expected["cpu_threads"]):
+            raise ValueError("HOLD: device, OOM counters or resource limits changed")
+        if time.monotonic()-started > 8:
+            raise ValueError("stale Linux telemetry")
+        if sample["available"] < required:
+            raise ValueError("insufficient effective Linux memory")
+        if sample["disk_free"] < 2<<30:
+            raise ValueError("insufficient destination disk")
+        if headroom and sample["gpu"]["free"] < 3584*MIB:
+            raise ValueError("insufficient free GPU memory for worker admission")
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+        raise HostPressure(str(error),sample,time.time(),time.monotonic()-started,required) from error
+    return sample
+
+
 def probe_profile():
-    return EXPERIMENTS / f".startup-{gpu_scope.boot()}-{source_signature()}.json"
+    suffix = "" if native_runtime.profile()=="victus-wsl2" else "-"+native_runtime.signature()
+    return EXPERIMENTS / f".startup-{gpu_scope.boot()}-{source_signature()}{suffix}.json"
 
 
 def startup_admission():
     path = probe_profile()
     if not path.is_file():
         raise RuntimeError("Verified CUDA startup measurement required")
-    profile = read(path)
+    raw = gpu_scope.read_bytes(path)
+    profile = json.loads(raw)
+    if native_runtime.profile()!="victus-wsl2" and profile.get("destination")!=native_runtime.contract():
+        raise RuntimeError("HOLD: probe belongs to another destination")
     receipt = read(gpu_scope.receipt_path(EXPERIMENTS,profile["token"],"closeout"))
+    if native_runtime.profile()!="victus-wsl2" and (
+            not profile.get("reservation_sha256") or
+            profile["reservation_sha256"]!=receipt.get("reservation_sha256")):
+        raise RuntimeError("HOLD: startup receipt differs from measured reservation")
     if (receipt["status"]!=0 or receipt["boot_id"]!=gpu_scope.boot()
             or receipt["reservation"]!=profile["token"] or receipt["scope"]!="linux_subreaper_echild_v1"):
         raise RuntimeError("Invalid startup measurement closeout")
-    peak = profile["rss_peak_bytes"]
-    drop = profile["baseline_bytes"]-profile["minimum_bytes"]
-    if type(peak) is not int or peak<=0 or profile["minimum_bytes"] < 1<<30:
+    headroom = measured_headroom(profile,receipt,raw)
+    return host_memory(headroom)
+
+
+def measured_headroom(profile,receipt,raw):
+    if receipt.get("measurement_sha256") != hashlib.sha256(raw).hexdigest():
+        raise RuntimeError("HOLD: unauthenticated startup measurement")
+    fields = ("baseline_bytes","minimum_bytes","rss_peak_bytes","worker_tree_rss_peak_sampled_bytes")
+    if any(type(profile.get(k)) is not int or profile[k]<=0 for k in fields):
         raise RuntimeError("Invalid startup memory measurement")
-    return host_memory(max(peak,drop)+256*MIB)
+    peak = max(profile["rss_peak_bytes"],profile["worker_tree_rss_peak_sampled_bytes"])
+    drop = profile["baseline_bytes"]-profile["minimum_bytes"]
+    if drop<0 or profile["minimum_bytes"] < 1<<30:
+        raise RuntimeError("Invalid startup memory measurement")
+    return max(peak,drop)+256*MIB
 
 
 def inference_latency(model, validation_inputs, device, synchronize):
@@ -148,17 +194,23 @@ def worker(job, *, data_dir="datasets"):
     scope = gpu_scope.inherited_slot(EXPERIMENTS)
     if scope["reservation"] != job["token"]:
         raise RuntimeError("HOLD: worker reservation differs from campaign intent")
+    native = native_runtime.profile() != "victus-wsl2"
+    if native:
+        native_runtime.validate_contract()
+        if (scope.get("runtime") != native_runtime.signature() or
+                read(ROOT/"campaign.json").get("destination") != native_runtime.contract()):
+            raise RuntimeError("HOLD: worker destination differs from reservation or campaign")
+        startup_admission()
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     import threading
     import psutil
     import torch
     imported = time.perf_counter()
     torch.cuda.init()
+    native_runtime.verify_cuda(torch.cuda)
     first = torch.zeros(1,device="cuda")
     torch.cuda.synchronize()
     startup = time.perf_counter()-imported
-    if "RTX 2050" not in torch.cuda.get_device_name():
-        raise RuntimeError("Unexpected GPU for the Victus calibration")
     del first
     from .calibration_data import CalibrationFashion
     from .config import ExperimentConfig
@@ -174,13 +226,18 @@ def worker(job, *, data_dir="datasets"):
         channels=channels or (8,), hidden_features=32, learning_rate=rate, epochs=epochs,
         validation_fraction=0.1, seed=seed, batch_size=32, num_workers=0, device="cuda",
         max_seconds=DURATION, data_dir=data_dir, output_dir=str(output.relative_to(PROJECT)),
-        publication_policy={"checkpoint_bytes":2*MIB,"manifest_bytes":65536})
+        publication_policy={"checkpoint_bytes":2*MIB,"manifest_bytes":65536},
+        **({"hardware_profile":{"name":native_runtime.profile(),
+                                "cpu_threads":native_runtime.contract()["cpu_threads"]}} if native else {}))
     adapter = CalibrationFashion()
     backend = LocalExecutionBackend()
     backend.supervised_worker = True
     stop = threading.Event()
     samples = {"rss_peak":0,"windows_available_min":2**63,"wsl_available_min":2**63,"count":0,
                "max_sample_gap_seconds":0.0,"campaign_bytes_peak_sampled":0}
+    if native:
+        del samples["windows_available_min"],samples["wsl_available_min"]
+        samples["effective_available_min"] = 2**63
     def sample():
         proc = psutil.Process()
         previous = time.monotonic()
@@ -189,8 +246,13 @@ def worker(job, *, data_dir="datasets"):
                 children = [proc,*proc.children(recursive=True)]
                 rss = sum(p.memory_info().rss for p in children if p.is_running())
                 samples["rss_peak"] = max(samples["rss_peak"],rss)
-                samples["windows_available_min"] = min(samples["windows_available_min"],host_memory())
-                samples["wsl_available_min"] = min(samples["wsl_available_min"],psutil.virtual_memory().available)
+                if native:
+                    telemetry = native_memory()
+                    samples["linux"] = telemetry
+                    samples["effective_available_min"] = min(samples["effective_available_min"],telemetry["available"])
+                else:
+                    samples["windows_available_min"] = min(samples["windows_available_min"],host_memory())
+                    samples["wsl_available_min"] = min(samples["wsl_available_min"],psutil.virtual_memory().available)
                 samples["count"] += 1
                 usage = size(ROOT)
                 samples["campaign_bytes_peak_sampled"] = max(samples["campaign_bytes_peak_sampled"],usage)
@@ -198,7 +260,7 @@ def worker(job, *, data_dir="datasets"):
                 samples["max_sample_gap_seconds"] = max(samples["max_sample_gap_seconds"],now-previous)
                 previous = now
                 if (torch.cuda.max_memory_reserved() > 3.5*(1<<30) or
-                        samples["wsl_available_min"] < 1<<30 or usage+32*MIB >= CAP or
+                        samples.get("wsl_available_min",1<<30) < 1<<30 or usage+32*MIB >= CAP or
                         shutil.disk_usage(ROOT).free < 2<<30 or
                         gpu_scope.clock() >= job["deadline"] or time.time_ns() >= job["wall_deadline"]):
                     raise RuntimeError("Resource threshold reached")
@@ -269,7 +331,10 @@ def supervise_job(job):
     resource.setrlimit(resource.RLIMIT_FSIZE,(FILE_LIMIT,FILE_LIMIT))
     metadata = {"reservation":job["token"],"start_ns":job["start_ns"],
         "memory_root":str(MEMORY.relative_to(PROJECT)),"output":str((ROOT/job["name"]).relative_to(PROJECT))}
-    if job["name"]=="candidate-00" and {p.name for p in ROOT.iterdir()}=={
+    if native_runtime.profile() != "victus-wsl2":
+        native_runtime.validate_contract()
+        metadata["runtime"] = native_runtime.signature()
+    if native_runtime.profile()=="victus-wsl2" and job["name"]=="candidate-00" and {p.name for p in ROOT.iterdir()}=={
             "campaign.lock","campaign.json","candidate-00.intent.json","candidate-00.dispatched"}:
         metadata["startup_protocol"] = 1
     with gpu_scope.reservation(EXPERIMENTS,"cuda",metadata) as handle:
@@ -292,6 +357,8 @@ def dispatch(job):
     if job!=read(ROOT/(name+".intent.json")):
         raise RuntimeError("HOLD: dispatch differs from recorded intent")
     state = read(ROOT/"campaign.json")
+    if native_runtime.profile() != "victus-wsl2" and state.get("destination") != native_runtime.contract():
+        raise RuntimeError("HOLD: dispatch destination differs from registration")
     remaining = min(job["deadline"]-gpu_scope.clock(),job["wall_deadline"]-time.time_ns())
     if (state["boot"]!=gpu_scope.boot() or state["source"]!=source_signature()
             or job["deadline"]!=state["start_ns"]+(DURATION-30)*10**9
@@ -315,7 +382,7 @@ def run():
     guard_retired(EXPERIMENTS,ROOT)
     if ROOT.resolve()!=ROOT:
         raise ValueError("Noncanonical experiment directory")
-    ROOT.mkdir(mode=0o700,exist_ok=True)
+    ROOT.mkdir(mode=0o700,exist_ok=native_runtime.profile()=="victus-wsl2")
     with (ROOT/"campaign.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         paused = []
@@ -342,14 +409,19 @@ def campaign(paused=None):
     version = source_signature()
     versions = {name:package_version(name) for name in ("torch","torchvision","numpy","psutil")}
     head = subprocess.check_output(["git","-C",str(PROJECT),"rev-parse","HEAD"],text=True,timeout=10).strip()
+    destination = {}
+    if native_runtime.profile() != "victus-wsl2":
+        native_runtime.validate_contract()
+        destination = {"destination":native_runtime.contract(),"campaign_id":ROOT.name}
     if not statefile.exists():
         if any(p.name!="campaign.lock" for p in ROOT.iterdir()):
             raise RuntimeError("HOLD: missing campaign origin")
         gpu_scope.persist(statefile,{"start_ns":entry,"wall_ns":wall_entry,
                                     "boot":gpu_scope.boot(),"source":version,
-                                    "schedule":jobs,"panel":PANEL,"head":head,"versions":versions})
+                                    "schedule":jobs,"panel":PANEL,"head":head,"versions":versions,**destination})
     state = read(statefile)
-    if state["source"]!=version or state["head"]!=head or state["versions"]!=versions:
+    if (state["source"]!=version or state["head"]!=head or state["versions"]!=versions
+            or any(state.get(k)!=v for k,v in destination.items())):
         raise RuntimeError("HOLD: campaign source or runtime changed")
     if (ROOT/"summary.json").exists():
         print((ROOT/"summary.json").read_text())
@@ -463,6 +535,8 @@ def campaign(paused=None):
 
 
 if __name__=="__main__":
+    native_runtime.validate_host(native_runtime.profile(),os.uname().release,
+                                 Path("/kaggle/working").is_dir(),PROJECT)
     if sys.argv[1:]==["run"]:
         run()
     elif sys.argv[1:]==["supervise"]:

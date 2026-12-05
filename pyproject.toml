@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=9,<10"]
+tpe = ["optuna==5.1.0"]
 
 [project.scripts]
 prometheus = "prometheus.cli:main"

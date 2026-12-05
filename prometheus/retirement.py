@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 
 from . import gpu_scope
-from .config import PROJECT_ROOT
+from .native_runtime import PROJECT as PROJECT_ROOT
 from .preregistration import locked, require
 
 TOKEN = "00000000000000000000000000000000"
