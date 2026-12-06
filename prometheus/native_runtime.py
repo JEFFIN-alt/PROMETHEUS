@@ -48,7 +48,11 @@ def bounded_training():
 
 
 def container_telemetry():
-    return kaggle_probe() or bounded_training()
+    return kaggle_probe() or bounded_training() or kaggle_campaign()
+
+
+def kaggle_campaign():
+    return profile()=="kaggle-t4" and os.environ.get("PROMETHEUS_NATIVE_OPERATION")=="experiment-a"
 
 def group_location():
     membership = Path("/proc/self/cgroup").read_text().splitlines()
@@ -240,11 +244,13 @@ def campaign_path(directory):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("profile", choices=PROFILES[1:])
-    parser.add_argument("operation", choices=("probe", "run"))
+    parser.add_argument("operation", choices=("probe", "run", "experiment-a"))
     parser.add_argument("gpu_uuid")
     parser.add_argument("--campaign-id", help="Separately authorized fresh 32-character lowercase hex ID")
     args = parser.parse_args()
-    if args.operation == "run" and not re.fullmatch("[0-9a-f]{32}", args.campaign_id or ""):
+    if args.operation=="experiment-a" and args.profile!="kaggle-t4":
+        parser.error("experiment-a admission requires kaggle-t4")
+    if args.operation != "probe" and not re.fullmatch("[0-9a-f]{32}", args.campaign_id or ""):
         parser.error("run requires an explicit fresh --campaign-id")
     if args.operation == "probe" and args.campaign_id is not None:
         parser.error("a probe uses its own identity")

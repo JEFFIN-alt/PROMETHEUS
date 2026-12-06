@@ -116,6 +116,9 @@ def probe_profile():
 
 
 def startup_admission():
+    if native_runtime.kaggle_campaign():
+        from scripts.kaggle_bounded_training import admit_campaign
+        return admit_campaign(sys.modules[__name__],read(ROOT/"campaign.json"))
     return admit_profile(probe_profile())
 
 
@@ -192,6 +195,39 @@ def check_before_trainer(job):
 
 
 def worker(job, *, data_dir="datasets"):
+    if native_runtime.kaggle_campaign():
+        import threading
+        from scripts.kaggle_bounded_training import check_training_sample
+        scope = gpu_scope.inherited_slot(EXPERIMENTS)
+        if (scope.get("operation")!="experiment-a" or scope.get("reservation")!=job["token"]
+                or scope.get("campaign_id")!=ROOT.name or job!=read(ROOT/(job["name"]+".intent.json"))):
+            raise RuntimeError("HOLD: campaign scope mismatch")
+        stop,ready = threading.Event(),threading.Event()
+        def watch():
+            previous = time.monotonic()
+            while not stop.is_set():
+                try:
+                    previous = check_training_sample(native_runtime.contract(),previous)
+                    ready.set()
+                except Exception as error:
+                    try:
+                        gpu_scope.persist(ROOT/(job["name"]+".container-rejection.json"),{"reason":str(error)})
+                    finally:
+                        os._exit(74)
+                stop.wait(0.2)
+        monitor = threading.Thread(target=watch,daemon=True)
+        monitor.start()
+        try:
+            if not ready.wait(1):
+                raise RuntimeError("HOLD: campaign monitor unavailable")
+            return _worker(job,data_dir=data_dir)
+        finally:
+            stop.set()
+            monitor.join()
+    return _worker(job,data_dir=data_dir)
+
+
+def _worker(job, *, data_dir):
     guard_retired(EXPERIMENTS,ROOT)
     start = time.perf_counter()
     scope = gpu_scope.inherited_slot(EXPERIMENTS)
@@ -337,6 +373,8 @@ def supervise_job(job):
     if native_runtime.profile() != "victus-wsl2":
         native_runtime.validate_contract()
         metadata["runtime"] = native_runtime.signature()
+        if native_runtime.kaggle_campaign():
+            metadata.update(operation="experiment-a",campaign_id=ROOT.name)
     if native_runtime.profile()=="victus-wsl2" and job["name"]=="candidate-00" and {p.name for p in ROOT.iterdir()}=={
             "campaign.lock","campaign.json","candidate-00.intent.json","candidate-00.dispatched"}:
         metadata["startup_protocol"] = 1
@@ -416,6 +454,8 @@ def campaign(paused=None):
     if native_runtime.profile() != "victus-wsl2":
         native_runtime.validate_contract()
         destination = {"destination":native_runtime.contract(),"campaign_id":ROOT.name}
+        if native_runtime.kaggle_campaign():
+            destination["grant"] = {"operation":"experiment-a","elapsed_seconds":DURATION,"bytes":CAP}
     if not statefile.exists():
         if any(p.name!="campaign.lock" for p in ROOT.iterdir()):
             raise RuntimeError("HOLD: missing campaign origin")
