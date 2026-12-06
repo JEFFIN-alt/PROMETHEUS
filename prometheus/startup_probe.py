@@ -1,9 +1,11 @@
 """One bounded, training-free startup measurement under the real R1 GPU slot."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import resource
+import re
 import sys
 import threading
 import time
@@ -16,6 +18,29 @@ def check_container(sample, expected):
     if (sample["available"] < 1<<30 or sample["events"] != expected["events"]
             or sample["limits"] != expected["limits"]):
         raise RuntimeError("HOLD: container reserve, pressure, OOM counters or limits changed")
+
+
+GAP = "HOLD: container telemetry gap exceeded one second"
+
+
+def pressure_watchdog(directory):
+    expected = native_runtime.contract()
+    previous = time.monotonic()
+
+    def sample():
+        nonlocal previous
+        started = time.monotonic()
+        reading = native_runtime.host_sample()
+        finished = time.monotonic()
+        if finished-previous > 1:
+            gpu_scope.persist(directory/"supervisor-rejection.json",dict(
+                reason=GAP,gap_seconds=finished-previous,read_seconds=finished-started))
+            raise RuntimeError(GAP)
+        check_container(reading,expected)
+        previous = finished
+        return reading["available"]
+
+    return sample
 
 
 def measure(directory, token, baseline):
@@ -44,16 +69,11 @@ def measure(directory, token, baseline):
     def watch_pressure():
         nonlocal pressure_minimum
         expected = native_runtime.contract()
-        previous = time.monotonic()
         while not stop.is_set():
             try:
                 sample = native_runtime.host_sample()
                 check_container(sample,expected)
                 pressure_minimum = min(pressure_minimum,sample["available"])
-                now = time.monotonic()
-                if now-previous > 1:
-                    raise RuntimeError("HOLD: container telemetry gap exceeded one second")
-                previous = now
                 pressure_ready.set()
             except Exception as error:
                 try:
@@ -168,10 +188,14 @@ def probe(directory):
                   memory_root=str((directory/"memory").relative_to(a.PROJECT)))
     if native:
         record["runtime"] = native_runtime.signature()
+    watchdog = pressure_watchdog(directory) if native_runtime.kaggle_probe() else None
+    if watchdog:
+        watchdog()
     with gpu_scope.reservation(a.EXPERIMENTS,"cuda",record) as handle:
         gpu_scope.supervise(a.EXPERIMENTS,handle,[sys.executable,"-B","-m",__spec__.name,"measure"],
                             json.dumps([str(directory),token,baseline]).encode(),90,
-                            measurement=directory/"measurement.json")
+                            measurement=directory/"measurement.json",
+                            watchdog=watchdog)
     raw = gpu_scope.read_bytes(directory/"measurement.json")
     result = json.loads(raw)
     proof = a.read(gpu_scope.receipt_path(a.EXPERIMENTS,token,"closeout"))
@@ -185,14 +209,66 @@ def probe(directory):
     gpu_scope.persist(profile,result)
     print(json.dumps(result))
     print("Worker exited; descendants reaped; GPU slot released.")
-    drop = baseline-result["minimum_bytes"]
+    drop = baseline-min(result["minimum_bytes"],proof.get("supervisor_minimum_bytes",baseline))
     headroom = 256+max(result["rss_peak_bytes"],result["worker_tree_rss_peak_sampled_bytes"],drop)/a.MIB
     print("Observed available RAM drop MiB:",drop/a.MIB)
     print("Admission headroom above 1 GiB reserve (MiB):",headroom)
     print("Required admission MiB:",1024+headroom)
 
 
+def recover_gap(directory,token):
+    """Explicitly release only a closed, time-accounted startup telemetry failure."""
+    from .preregistration import locked, require
+    audit = gpu_scope.receipt_path(directory,token,"probe-clearance")
+    require(directory==directory.resolve(strict=True),"noncanonical experiments directory")
+    with locked(directory/".gpu-training.lock",True) as slot:
+        current = slot.read(16385)
+        prior = json.loads(gpu_scope.read_bytes(audit)) if audit.exists() else None
+        require(current or prior,"reservation unavailable")
+        raw = current or bytes.fromhex(prior["reservation_hex"])
+        decision = gpu_scope.inspect_reservation(directory,io.BytesIO(raw))
+        require(decision.get("reservation")==token and decision["state"]=="quiescent"
+                and 0<decision["upper_ns"]<=95*10**9,"missing bounded scope closure")
+        record = json.loads(raw)
+        require(set(record)==set("pid pid_namespace boot_id start_ticks device reservation start_ns output memory_root runtime".split())
+                and record["device"]=="cuda" and re.fullmatch("experiments/startup-[0-9a-f]{32}",record["output"])
+                and record["memory_root"]==record["output"]+"/memory"
+                and re.fullmatch("[0-9a-f]{64}",record["runtime"]),"unexpected probe binding")
+        root = directory.parent/record["output"]
+        require(root.parent==directory and root==root.resolve(strict=True),"unexpected evidence directory")
+        closeout = gpu_scope.read_bytes(gpu_scope.receipt_path(directory,token,"closeout"))
+        proof = json.loads(closeout)
+        legacy = proof["status"]==74 and "watchdog_error" not in proof
+        require(legacy or proof.get("watchdog_error")==GAP,"unexpected worker outcome")
+        name = "container-rejection.json" if legacy else "supervisor-rejection.json"
+        require({p.name for p in root.iterdir()}=={name},"unexpected probe artifacts")
+        rejection = gpu_scope.read_bytes(root/name)
+        require(json.loads(rejection)["reason"]==GAP and "measurement_sha256" not in proof,
+                "missing telemetry-gap evidence")
+        require(record["boot_id"]==gpu_scope.boot() and proof["end_ns"]<=gpu_scope.clock()
+                and record["pid_namespace"]==Path("/proc/self/ns/pid").stat().st_ino,"different process scope")
+        require(record["pid"]!=proof["worker_pid"],"ambiguous worker identity")
+        for pid in (record["pid"],proof["worker_pid"]):
+            require(type(pid) is int and pid>1,"invalid process identity")
+            try:
+                (Path("/proc")/str(pid)).stat()
+            except FileNotFoundError:
+                continue
+            raise ValueError("HOLD: process identity still present")
+        receipt = dict(reservation_hex=raw.hex(),upper_ns=proof["upper_ns"],
+                       closeout_sha256=hashlib.sha256(closeout).hexdigest(),
+                       rejection_sha256=hashlib.sha256(rejection).hexdigest(),uid=os.getuid())
+        gpu_scope.persist(audit,receipt)
+        if current:
+            slot.truncate(0)
+            os.fsync(slot.fileno())
+        return receipt
+
+
 if __name__ == "__main__":
+    if len(sys.argv)==3 and sys.argv[1]=="recover-gap":
+        print(json.dumps(recover_gap(a.EXPERIMENTS,sys.argv[2])))
+        sys.exit(0)
     native_runtime.validate_host(native_runtime.profile(),os.uname().release,
                                  Path("/kaggle/working").is_dir(),a.PROJECT)
     if sys.argv[1:]==["measure"]:

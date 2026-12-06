@@ -75,7 +75,7 @@ def read_bytes(path):
         return raw
 
 
-def supervise(directory, handle, command, request, limit, *, measurement=None):
+def supervise(directory, handle, command, request, limit, *, measurement=None, watchdog=None):
     """Return only on successful exit and positive scope closure. Caller owns flock."""
     subreaper()
     if not quiescent():
@@ -90,15 +90,40 @@ def supervise(directory, handle, command, request, limit, *, measurement=None):
     if clock() >= deadline:
         raise TimeoutError("GPU scope budget exhausted before worker launch")
     env = dict(os.environ, PROMETHEUS_SLOT_FD=str(handle.fileno()))
+    watchdog_error = None
+    minimum = None
+    def poll_watchdog():
+        nonlocal minimum
+        reading = watchdog()
+        minimum = reading if minimum is None else min(minimum,reading)
     with tempfile.TemporaryFile() as stdin:
         stdin.write(request)
         stdin.seek(0)
         worker = subprocess.Popen(command, stdin=stdin, env=env, pass_fds=(handle.fileno(),))
         try:
-            status = worker.wait(timeout=max(0, deadline - clock()) / 1_000_000_000)
+            while True:
+                remaining = max(0, deadline - clock()) / 1_000_000_000
+                try:
+                    status = worker.wait(timeout=min(0.2,remaining) if watchdog else remaining)
+                except subprocess.TimeoutExpired:
+                    if not watchdog or clock() >= deadline:
+                        raise
+                    poll_watchdog()
+                    continue
+                if watchdog:
+                    poll_watchdog()
+                break
         except subprocess.TimeoutExpired:
             worker.kill()
             status = worker.wait(timeout=5)
+            if watchdog:
+                watchdog_error = "startup deadline exhausted"
+        except Exception as error:
+            worker.kill()
+            status = worker.wait(timeout=5)
+            if watchdog is None:
+                raise
+            watchdog_error = str(error)
     # Worker death may reparent a detached grandchild to this supervisor.
     if not quiescent():
         raise RuntimeError("HOLD: surviving GPU descendant; interrupted expenditure unresolved")
@@ -108,12 +133,18 @@ def supervise(directory, handle, command, request, limit, *, measurement=None):
     proof = {"reservation_sha256": identity, "reservation": token, "worker_pid": worker.pid,
              "status": status, "upper_ns": end - record["start_ns"], "boot_id": record["boot_id"],
              "start_ns": record["start_ns"], "end_ns": end, "scope": "linux_subreaper_echild_v1"}
-    if measurement is not None and status == 0:
+    if watchdog_error is not None:
+        proof["watchdog_error"] = watchdog_error
+    elif measurement is not None and status == 0:
+        if watchdog:
+            proof["supervisor_minimum_bytes"] = minimum
         raw_measurement = read_bytes(measurement)
         if json.loads(raw_measurement)["token"] != token:
             raise RuntimeError("HOLD: measurement reservation mismatch")
         proof["measurement_sha256"] = hashlib.sha256(raw_measurement).hexdigest()
     persist(receipt_path(directory, token, "closeout"), proof)
+    if "watchdog_error" in proof:
+        raise RuntimeError("HOLD: "+proof["watchdog_error"])
     if status:
         raise RuntimeError(f"HOLD: GPU worker exited {status}; bounded charge recorded for {token}")
 

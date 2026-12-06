@@ -148,8 +148,11 @@ def measured_headroom(profile,receipt,raw):
     if any(type(profile.get(k)) is not int or profile[k]<=0 for k in fields):
         raise RuntimeError("Invalid startup memory measurement")
     peak = max(profile["rss_peak_bytes"],profile["worker_tree_rss_peak_sampled_bytes"])
-    drop = profile["baseline_bytes"]-profile["minimum_bytes"]
-    if drop<0 or profile["minimum_bytes"] < 1<<30:
+    supervisor_minimum = receipt.get("supervisor_minimum_bytes",profile["minimum_bytes"])
+    if type(supervisor_minimum) is not int or supervisor_minimum < 1<<30:
+        raise RuntimeError("Invalid supervisor memory measurement")
+    drop = profile["baseline_bytes"]-min(profile["minimum_bytes"],supervisor_minimum)
+    if profile["minimum_bytes"]>profile["baseline_bytes"] or profile["minimum_bytes"] < 1<<30:
         raise RuntimeError("Invalid startup memory measurement")
     return max(peak,drop)+256*MIB
 
