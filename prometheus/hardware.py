@@ -1,8 +1,6 @@
 """Local execution defaults and observable hardware capabilities."""
 from dataclasses import asdict, dataclass
 import os
-import psutil
-import torch
 
 
 @dataclass(frozen=True)
@@ -47,6 +45,9 @@ class HardwareCapabilities:
 
 
 def discover_hardware(*, probe_gpu=True):
+    import psutil
+    import torch
+
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     gpus = []
     for index in range(torch.cuda.device_count() if probe_gpu and torch.cuda.is_available() else 0):

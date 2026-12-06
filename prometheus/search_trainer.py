@@ -1,4 +1,4 @@
-"""CPU search objective backed by the normal fenced trainer and committed metrics."""
+"""Search objectives backed by the fenced trainer and committed metrics."""
 from dataclasses import dataclass, replace
 from importlib.metadata import version
 import json
@@ -7,13 +7,14 @@ from pathlib import Path
 import platform
 
 from .config import ExperimentConfig, PROJECT_ROOT
+from .calibration_data import CalibrationFashion
 from .engine.data import DATASET_ADAPTERS, build_loaders, configured_input, split_indices
 from .engine.publication import Checkpoints
 from .engine.trainer import run_experiment
 from .memory.dataset import dataset_record, split_record
 from .memory.canonical import canonical
 from .memory.repository import SQLiteExperimentStore
-from .memory.source import source_record
+from .memory.source import component, source_record
 
 
 def canonical_model_config(config):
@@ -46,23 +47,47 @@ class TrainerObjective:
     config: ExperimentConfig
     data_seed: int
     metric: str = "loss"
+    device = "cpu"
+
+    def pool_for(self, phase):
+        if self.config.dataset == "a_quarter" and phase == "validation":
+            return "a_full"
+        return self.config.dataset
+
+    def adapters(self, config):
+        adapter = CalibrationFashion() if config.dataset in ("a_quarter", "a_full") else FixedPool(self.data_seed)
+        return {config.dataset: adapter}
 
     def contract(self, space, plan):
         cfg = self.config
-        if (cfg.device != "cpu" or cfg.num_workers != 0 or cfg.download
+        if (cfg.device != self.device or cfg.num_workers != 0 or cfg.download
                 or tuple(space.shape) != configured_input(cfg).shape or space.classes != cfg.num_classes
                 or (self.metric, plan.direction) not in (("loss", "min"), ("accuracy", "max"))):
-            raise ValueError("Incompatible CPU trainer, search space or objective")
-        data = build_loaders(cfg, {cfg.dataset: FixedPool(self.data_seed)})
-        if data.split["official_test_used"] or data.metadata.inputs != configured_input(cfg):
-            raise ValueError("Incompatible search input or partition")
-        dataset = dataset_record(data.source)
+            raise ValueError("Incompatible search trainer, space or objective")
+        if cfg.dataset == "a_quarter" and (plan.epochs, plan.validation_epochs) != (1, 4):
+            raise ValueError("Calibrated search requires one screening epoch and four validation epochs")
+        pools = {cfg.dataset: (*plan.seeds, *plan.validation_seeds)}
+        if self.pool_for("validation") != cfg.dataset:
+            pools = {cfg.dataset: plan.seeds, self.pool_for("validation"): plan.validation_seeds}
         seeds = {}
-        for seed in (*plan.seeds, *plan.validation_seeds):
-            split = split_record(dataset, {**data.split, "seed": seed}, cfg.validation_fraction)
-            seeds[str(seed)] = dict(dataset=dataset.digest, split=split.digest,
-                                    indices=data.split["split_sha256"])
-        source = source_record(PROJECT_ROOT).payload()
+        validation_ids = None
+        for pool, pool_seeds in pools.items():
+            pool_config = replace(cfg, dataset=pool)
+            data = build_loaders(pool_config, self.adapters(pool_config))
+            if data.split["official_test_used"] or data.metadata.inputs != configured_input(cfg):
+                raise ValueError("Incompatible search input or partition")
+            current_ids = data.split["sample_ids"]["validation"]
+            if validation_ids is not None and validation_ids != current_ids:
+                raise ValueError("Search and validation pools disagree on evaluation samples")
+            validation_ids = current_ids
+            dataset = dataset_record(data.source)
+            for seed in pool_seeds:
+                split = split_record(dataset, {**data.split, "seed": seed}, cfg.validation_fraction)
+                seeds[str(seed)] = dict(dataset=dataset.digest, split=split.digest,
+                                        indices=data.split["split_sha256"])
+        adapter = self.adapters(cfg)[cfg.dataset]
+        adapter_path = component(PROJECT_ROOT, type(adapter))["module_path"]
+        source = source_record(PROJECT_ROOT, (adapter_path,)).payload()
         training = cfg.as_dict()
         for key in ("data_dir", "output_dir", "seed", "epochs", "model_family", "channels", "hidden_features"):
             del training[key]
@@ -79,6 +104,7 @@ class TrainerObjective:
         model, seed = request["candidate"], request["seed"]
         return canonical_model_config(replace(self.config, model_family=model["family"],
             **model["parameters"], seed=seed, epochs=request["epochs"],
+            dataset=self.pool_for(request.get("phase", "search")),
             output_dir=str(root / request["evaluation"])))
 
     def readback_contract(self, space, plan, frozen):
@@ -88,10 +114,13 @@ class TrainerObjective:
         context["objective"]["source"] = frozen["objective"]["source"]
         return context
 
-    def evaluate(self, request):
+    def evaluate(self, request, *, backend=None):
+        if self.device != "cpu" and backend is None:
+            raise ValueError("CUDA evaluation requires supervised trainer execution")
         root = Path(request["root"]).absolute()
         cfg = self.config_for(request)
-        result = run_experiment(cfg, adapters={cfg.dataset: FixedPool(self.data_seed)}, memory_root=root)
+        kwargs = {"backend": backend} if backend is not None else {}
+        result = run_experiment(cfg, adapters=self.adapters(cfg), memory_root=root, **kwargs)
         if result["status"] != "completed" or result["official_test_used"]:
             raise ValueError("Incomplete search trial or unexpected partition")
         probe = result["checkpoint_validation"]["latest"]
@@ -138,3 +167,27 @@ class TrainerObjective:
         score, = (m["value"] for m in intent["metrics"] if m["partition"] == "validation"
                   and m["metric"] == context["objective"]["metric"] and m["version"] == 1)
         return score, dict(checkpoint=publication, **identity)
+
+
+class KaggleTrainerObjective(TrainerObjective):
+    device = "cuda"
+    requires_verified_scores = True
+
+    def contract(self, space, plan):
+        from . import native_runtime as runtime
+        if (not runtime.kaggle_search() or self.config.dataset != "a_quarter"
+                or self.config.cpu_threads > runtime.contract()["cpu_threads"]):
+            raise ValueError("CUDA search requires the calibrated pools and a qualified Kaggle runtime")
+        context = super().contract(space, plan)
+        context["execution"]["destination"] = runtime.contract()
+        return context
+
+    def supervise(self, request, deadline):
+        from .search_cuda import dispatch
+        return dispatch(self.config.as_dict(), self.data_seed, self.metric, request, deadline)
+
+    def verify(self, request, outcome):
+        from .search_cuda import closed_outcome
+        if closed_outcome(request) != outcome:
+            raise ValueError("CUDA outcome differs from the supervised closeout")
+        super().verify(request, outcome)

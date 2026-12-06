@@ -1,10 +1,13 @@
 """Sequential R2-A controller. All wall-time limits are explicit seconds."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import json
 import math
 import multiprocessing
 import os
+from pathlib import Path
+import resource
+import shutil
 import signal
 from statistics import mean
 from typing import Protocol
@@ -17,6 +20,7 @@ _cli_start = clock() if __name__ == "__main__" else None
 from .memory.canonical import Record
 from .memory.search_history import SearchHistory, SearchHold
 from .search_space import SeededRandom, positive
+from .storage_budget import FILE_LIMIT, RECEIPT_BYTES, job_grant, size, validation_reserve
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,9 @@ class Plan:
     reserve_seconds: int
     candidate_limit: int
     direction: str = "min"
+    validation_epochs: int | None = None
+    validation_trial_seconds: int | None = None
+    storage_limit_bytes: int | None = None
 
     def __post_init__(self):
         seeds = (*self.seeds, *self.validation_seeds)
@@ -37,9 +44,16 @@ class Plan:
                 or any(type(s) is not int or not 0 <= s < 2**32 for s in (*seeds, self.search_seed))
                 or not all(map(positive, (self.epochs, self.total_seconds, self.trial_seconds,
                                           self.reserve_seconds, self.candidate_limit)))
-                or self.reserve_seconds < len(self.validation_seeds) * self.trial_seconds
+                or any(value is not None and not positive(value)
+                       for value in (self.validation_epochs, self.validation_trial_seconds, self.storage_limit_bytes))
+                or self.reserve_seconds < len(self.validation_seeds) * self.seconds_for("validation")
                 or self.reserve_seconds >= self.total_seconds or self.direction not in ("min", "max")):
             raise ValueError("Invalid seed, fidelity, direction or shared time budget")
+
+    def seconds_for(self, phase):
+        if phase == "validation" and self.validation_trial_seconds is not None:
+            return self.validation_trial_seconds
+        return self.trial_seconds
 
 
 class EvaluationFailure(Exception):
@@ -97,7 +111,19 @@ def _worker(pipe, objective, request, deadline):
 
 
 def supervise(objective, request, deadline):
-    return _supervise(_worker, (objective, request), deadline)
+    if hasattr(objective, "supervise"):
+        return objective.supervise(request, deadline)
+    monitor = None
+    if "storage_ceiling" in request:
+        def monitor():
+            check_storage_ceiling(request)
+    return _supervise(_worker, (objective, request), deadline, monitor)
+
+
+def check_storage_ceiling(request):
+    if (size(Path(request["root"])) + FILE_LIMIT > request["storage_ceiling"]
+            or shutil.disk_usage(request["root"]).free < (2 << 30) + request["storage_reserve"]):
+        raise SearchHold("HOLD: campaign storage budget exceeded")
 
 
 def _owned_worker(pipe, parent, target, args, deadline):
@@ -109,15 +135,21 @@ def _owned_worker(pipe, parent, target, args, deadline):
     target(pipe, *args, deadline)
 
 
-def _supervise(target, args, deadline):
+def _supervise(target, args, deadline, monitor=None):
     ctx = multiprocessing.get_context("spawn")
     reader, writer = ctx.Pipe(duplex=False)
     proc = ctx.Process(target=_owned_worker, args=(writer, os.getpid(), target, args, deadline))
     try:
         proc.start()
         writer.close()
-        if not reader.poll(max(0, (deadline - clock()) / 1e9)):
-            raise SearchHold("HOLD: worker time budget expired")
+        while True:
+            remaining = (deadline - clock()) / 1e9
+            if remaining <= 0:
+                raise SearchHold("HOLD: worker time budget expired")
+            if reader.poll(min(0.5, remaining) if monitor else remaining):
+                break
+            if monitor:
+                monitor()
         try:
             result = reader.recv()
         except EOFError as error:
@@ -164,28 +196,86 @@ def strategy_call(strategy, method, args, deadline):
         return _supervise(_strategy_worker, (strategy, method, args), deadline)
 
 
+@contextmanager
+def file_ceiling():
+    original = resource.getrlimit(resource.RLIMIT_FSIZE)
+    soft = FILE_LIMIT if original[0] == resource.RLIM_INFINITY else min(original[0], FILE_LIMIT)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (soft, original[1]))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, original)
+
+
+def validation_storage_reserve(plan, remaining=None):
+    return validation_reserve(plan.validation_epochs or plan.epochs,
+                              len(plan.validation_seeds) if remaining is None else remaining)
+
+
+def has_storage(root, limit, epochs, external_receipts, *, reserve=0):
+    grant = job_grant(epochs) + reserve
+    return (size(Path(root)) + external_receipts * RECEIPT_BYTES + grant <= limit
+            and shutil.disk_usage(root).free >= (2 << 30) + grant)
+
+
+def admit_storage(root, limit, epochs, external_receipts, *, reserve=0):
+    # Allow the search ledger, rollback journal and protected validation reserve.
+    if not has_storage(root, limit, epochs, external_receipts, reserve=reserve):
+        raise SearchHold("HOLD: insufficient campaign storage grant")
+
+
 def run_search(root, space, plan, objective: Objective, *, resume=False, strategy_factory=SeededRandom):
     """Create a fresh search directory, or explicitly reopen its original budget."""
-    with SearchHistory.open(root, resume=resume, started=_cli_start, defer_receipts=True) as ledger:
+    bounded = plan.storage_limit_bytes is not None
+    with (file_ceiling() if bounded else nullcontext()), SearchHistory.open(
+            root, resume=resume, started=_cli_start, defer_receipts=True) as ledger:
         campaign = ledger.campaign()
         seconds = plan.total_seconds
         if resume:
             frozen = json.loads(campaign["spec"])
-            seconds = frozen["plan"]["total_seconds"]
-            if plan.total_seconds != seconds:
+            frozen_plan = frozen["plan"]
+            seconds = frozen_plan["total_seconds"]
+            if (plan.total_seconds != seconds
+                    or plan.reserve_seconds != frozen_plan["reserve_seconds"]
+                    or plan.trial_seconds != frozen_plan["trial_seconds"]
+                    or plan.validation_epochs != frozen_plan.get("validation_epochs")
+                    or plan.validation_trial_seconds != frozen_plan.get("validation_trial_seconds")
+                    or list(plan.seeds) != frozen_plan["seeds"]
+                    or list(plan.validation_seeds) != frozen_plan["validation_seeds"]):
                 raise SearchHold("HOLD: frozen search budget differs")
+            if plan.storage_limit_bytes != frozen_plan.get("storage_limit_bytes"):
+                raise SearchHold("HOLD: frozen storage budget differs")
         end = campaign["start"] + seconds * 10**9
         search_end = end - plan.reserve_seconds * 10**9
         grant = plan.trial_seconds * 10**9
         terminal = resume and campaign["ended"] is not None
+        limit = plan.storage_limit_bytes
+        switched = ledger.validation_start(campaign) if resume and bounded else None
+        validation_end = min(end, switched + plan.reserve_seconds * 10**9) if switched is not None else end
         # An explicit terminal readback has a fresh inspection timeout and no dispatch authority.
         setup_end = clock() + seconds * 10**9 if terminal else search_end
         try:
+            if switched is not None and not terminal:
+                setup_end = validation_end
+            elif resume and not bounded and not terminal and plan.validation_epochs is not None:
+                # During validation, replay may use time released by completed validation grants.
+                with controller_deadline(end):
+                    completed_validation = sum(row["phase"] == "validation" for row in ledger.history())
+                    validation_grant = plan.seconds_for("validation") * 10**9
+                    if completed_validation:
+                        remaining = max(0, len(plan.validation_seeds) - completed_validation)
+                        setup_end = max(search_end, end - remaining * validation_grant)
             with controller_deadline(setup_end):
                 ledger.check_database()
                 if resume:
                     ledger.bind(frozen)
                     ledger.check_receipts()
+                if bounded and not resume:
+                    try:
+                        admit_storage(root, limit, plan.epochs, 0, reserve=validation_storage_reserve(plan))
+                    except (OSError, SearchHold):
+                        ledger.stop("HOLD")
+                        raise
                 candidates = space.candidates()
                 strategy = strategy_factory(candidates, plan.search_seed)
                 if getattr(strategy, "direction", plan.direction) != plan.direction:
@@ -197,34 +287,42 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
                 spec = dict(version=1, strategy=strategy.specification(),
                             candidates=candidates, space=dict(version=space.version, shape=space.shape,
                                 classes=space.classes, max_parameters=space.max_parameters), objective=context,
-                            plan=asdict(plan), pruning=False)
+                            plan={key: value for key, value in asdict(plan).items() if value is not None},
+                            pruning=False)
                 if "generations" in campaign.keys():
                     spec.update(version=2, strategy_adapter=[type(strategy).__module__, type(strategy).__qualname__])
+                if bounded:
+                    spec["phase_budget"] = {"version": 1, "storage_limit_bytes": limit}
                 ledger.bind(spec)
         except TimeoutError:
             if not terminal:
                 ledger.stop("HOLD")
             raise
-        past = {}
+        past, dispatches = {}, {}
 
-        def request_for(key, seed):
-            identity = Record.make("search-evaluation", dict(candidate=key, seed=seed,
-                epochs=plan.epochs, trial_seconds=plan.trial_seconds,
-                objective=context["objective"], data=context["seeds"][str(seed)]))
-            return dict(root=str(root), candidate=candidates[key], evaluation=identity.digest,
-                        seed=seed, epochs=plan.epochs, context=context)
+        def request_for(phase, key, seed):
+            epochs = plan.validation_epochs if phase == "validation" and plan.validation_epochs else plan.epochs
+            identity = dict(candidate=key, seed=seed, epochs=epochs, trial_seconds=plan.seconds_for(phase),
+                            objective=context["objective"], data=context["seeds"][str(seed)])
+            if plan.validation_epochs is not None or plan.validation_trial_seconds is not None:
+                identity["phase"] = phase
+            return dict(root=str(root), candidate=candidates[key],
+                        evaluation=Record.make("search-evaluation", identity).digest,
+                        seed=seed, epochs=epochs, phase=phase, context=context)
 
         try:
             with controller_deadline(setup_end):
                 for row in ledger.history():
                     phase, key, seed = row["phase"], row["candidate"], row["seed"]
                     outcome = json.loads(row["outcome"])
-                    request = request_for(key, seed)
+                    request = request_for(phase, key, seed)
+                    request.update(token=row["token"], deadline=row["deadline"])
                     if row["evaluation"] != request["evaluation"] or outcome["state"] not in ("COMPLETE", "FAILED"):
                         raise SearchHold("HOLD: inconsistent search history")
                     if outcome["state"] == "COMPLETE":
                         objective.verify(request, outcome)
                     past[phase, key, seed] = outcome
+                    dispatches[phase, key, seed] = request
         except TimeoutError:
             if not terminal:
                 ledger.stop("HOLD")
@@ -239,15 +337,37 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
             prior = past.get((phase, key, seed))
             if prior is not None:
                 return prior
-            deadline = clock() + grant
+            deadline = clock() + plan.seconds_for(phase) * 10**9
+            if bounded and phase == "validation":
+                deadline = min(deadline, cutoff)
+                if deadline <= clock():
+                    return None
             if deadline > cutoff:
                 return None
-            request = request_for(key, seed)
+            request = request_for(phase, key, seed)
             evaluation = request["evaluation"]
+            if bounded:
+                receipts = (ledger.campaign()["issued"] + 1) if context.get("execution", {}).get("device") == "cuda" else 0
+                remaining = len(plan.validation_seeds)
+                if phase == "validation":
+                    remaining -= plan.validation_seeds.index(seed) + 1
+                reserve = validation_storage_reserve(plan, remaining)
+                request["storage_ceiling"] = limit - reserve - receipts * RECEIPT_BYTES
+                request["storage_reserve"] = reserve
+                try:
+                    with controller_deadline(deadline):
+                        admit_storage(root, limit, request["epochs"], receipts, reserve=reserve)
+                except (OSError, SearchHold, TimeoutError):
+                    ledger.stop("HOLD")
+                    raise
             token = ledger.issue(evaluation, phase, key, seed, deadline)
+            request.update(token=token, deadline=deadline)
             try:
                 outcome = supervise(objective, request, deadline)
-                if outcome["state"] == "COMPLETE" and getattr(strategy, "requires_verified_scores", False):
+                if bounded:
+                    check_storage_ceiling(request)
+                if outcome["state"] == "COMPLETE" and (getattr(strategy, "requires_verified_scores", False)
+                        or getattr(objective, "requires_verified_scores", False)):
                     with controller_deadline(deadline):
                         objective.verify(request, outcome)
             except BaseException as error:
@@ -257,6 +377,7 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
             if outcome["state"] == "HOLD":
                 raise SearchHold(outcome["detail"])
             past[phase, key, seed] = outcome
+            dispatches[phase, key, seed] = request
             return outcome
 
         scores, visited = {}, set()
@@ -265,8 +386,9 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
         if len(previous_order) > len(intents):
             ledger.stop("HOLD")
             raise SearchHold("HOLD: dispatch has no durable proposal intent")
-        validating = any(phase == "validation" for phase, _, _ in past)
+        validating = switched is not None or any(phase == "validation" for phase, _, _ in past)
         exhausted = False
+        storage_exhausted = False
         for position in range(plan.candidate_limit):
             if position < len(intents):
                 key, token = intents[position]["candidate"], intents[position]["token"]
@@ -274,7 +396,7 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
                     try:
                         trace = json.loads(intents[position]["sampler_trace"])
                         strategy, _ = strategy_call(strategy, "replay_ask", (token, key, trace),
-                                                     min(search_end, clock() + grant))
+                                                     min(setup_end, clock() + grant))
                     except Exception:
                         ledger.stop("HOLD")
                         raise
@@ -286,6 +408,17 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
                 ask_end = min(now + grant, search_end - len(plan.seeds) * grant)
                 if now >= ask_end:
                     break
+                if bounded:
+                    receipts = (ledger.campaign()["issued"] + 1) if context.get("execution", {}).get("device") == "cuda" else 0
+                    try:
+                        with controller_deadline(ask_end):
+                            if not has_storage(root, limit, plan.epochs, receipts,
+                                               reserve=validation_storage_reserve(plan)):
+                                storage_exhausted = True
+                                break
+                    except (OSError, TimeoutError):
+                        ledger.stop("HOLD")
+                        raise
                 token = ledger.begin_ask(position, ask_end)
                 try:
                     strategy, key = strategy_call(strategy, "ask_for", (token,), ask_end)
@@ -318,7 +451,7 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
                 ledger.stop("HOLD")
                 raise SearchHold("HOLD: generated candidate has an incomplete evaluation block")
             try:
-                tell_end = min(search_end, clock() + grant)
+                tell_end = min(setup_end, clock() + grant)
                 external = not local_random(strategy)
                 delivered = position < len(intents) and intents[position]["tell_finished"] is not None
                 if external and not delivered:
@@ -337,6 +470,8 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
             reason = "SPACE_EXHAUSTED"
         elif len(visited) >= plan.candidate_limit:
             reason = "CANDIDATE_LIMIT"
+        elif storage_exhausted:
+            reason = "STORAGE_BUDGET"
         else:
             reason = "SEARCH_BUDGET"
         if scores:
@@ -345,16 +480,20 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
             if any(key != incumbent for phase, key, seed in past if phase == "validation"):
                 ledger.stop("HOLD")
                 raise SearchHold("HOLD: recorded incumbent differs from replay")
-            if clock() + grant <= end:
+            if not validating and (bounded or clock() + plan.seconds_for("validation") * 10**9 <= end):
                 try:
                     with controller_deadline(search_end):
                         for seed in plan.seeds:
-                            objective.verify(request_for(incumbent, seed), past["search", incumbent, seed])
+                            key = "search", incumbent, seed
+                            objective.verify(dispatches[key], past[key])
                 except Exception:
                     ledger.stop("HOLD")
                     raise
             for seed in plan.validation_seeds:
-                result = evaluate("validation", incumbent, seed, end)
+                if bounded and switched is None:
+                    switched = ledger.enter_validation()
+                    validation_end = min(end, switched + plan.reserve_seconds * 10**9)
+                result = evaluate("validation", incumbent, seed, validation_end)
                 if result is None:
                     reason += "/VALIDATION_BUDGET"
                     break
@@ -368,24 +507,34 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
 
 
 def main():
-    """Run an explicitly configured local CPU search; no implicit workload or budget."""
+    """Run an explicitly configured search with a local time budget."""
     import argparse
     from pathlib import Path
     from .config import ExperimentConfig
     from .search_space import Space
-    from .search_trainer import TrainerObjective
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spec", type=Path, help="JSON with space, plan, trainer, data_seed, metric and optional strategy")
     parser.add_argument("directory", type=Path, help="new directory under experiments")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--kaggle-gpu", metavar="GPU_UUID")
     args = parser.parse_args()
     spec = json.loads(args.spec.read_text())
     if set(spec) - {"strategy"} != {"space", "plan", "trainer", "data_seed", "metric"}:
         parser.error("Expected space, plan, trainer, data_seed, metric and optional strategy")
     plan = Plan(**spec["plan"])
+    if args.kaggle_gpu:
+        if spec["trainer"].get("device") != "cuda":
+            parser.error("--kaggle-gpu requires trainer.device=cuda")
+        from .search_cuda import configure
+        with controller_deadline(_cli_start + (plan.total_seconds - plan.reserve_seconds) * 10**9):
+            configure(args.kaggle_gpu)
+    elif spec["trainer"].get("device", "auto") != "cpu":
+        parser.error("Use trainer.device=cpu or explicitly select a Kaggle GPU")
+    from .search_trainer import KaggleTrainerObjective, TrainerObjective
+    objective_type = KaggleTrainerObjective if args.kaggle_gpu else TrainerObjective
     factory = select_strategy(spec.get("strategy", {"name": "random"}), plan)
     result = run_search(args.directory, Space(**spec["space"]), plan,
-                        TrainerObjective(ExperimentConfig.from_dict(spec["trainer"]),
+                        objective_type(ExperimentConfig.from_dict(spec["trainer"]),
                                          spec["data_seed"], spec["metric"]), resume=args.resume,
                         strategy_factory=factory)
     print(json.dumps(result, allow_nan=False))
@@ -398,7 +547,11 @@ def select_strategy(options, plan):
             and set(options) in ({"name", "startup_trials"}, {"name", "startup_trials", "max_draws"})):
         from .search_tpe import tpe_factory
         return tpe_factory(plan, startup_trials=options["startup_trials"], max_draws=options.get("max_draws", 16))
-    raise ValueError("Expected random or tpe with startup_trials and optional max_draws")
+    if (isinstance(options, dict) and options.get("name") == "evolution"
+            and set(options) <= {"name", "population_size", "tournament_size", "max_draws"}):
+        from .search_evolution import evolution_factory
+        return evolution_factory(plan, **{k: v for k, v in options.items() if k != "name"})
+    raise ValueError("Invalid random, tpe or evolution strategy configuration")
 
 
 if __name__ == "__main__":

@@ -48,7 +48,11 @@ def bounded_training():
 
 
 def container_telemetry():
-    return kaggle_probe() or bounded_training() or kaggle_campaign()
+    return kaggle_probe() or bounded_training() or kaggle_campaign() or kaggle_search()
+
+
+def kaggle_search():
+    return profile()=="kaggle-t4" and os.environ.get("PROMETHEUS_NATIVE_OPERATION")=="r2-search"
 
 
 def kaggle_campaign():

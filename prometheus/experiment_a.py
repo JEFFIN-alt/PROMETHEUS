@@ -18,6 +18,7 @@ from uuid import uuid4
 from . import gpu_scope, native_runtime
 from .retirement import guard as guard_retired
 from .calibration_scores import PANEL, evaluate, nominate, schedule
+from .storage_budget import FILE_LIMIT, JOB_BYTES, size
 
 PROJECT = Path(__file__).resolve().parents[1]
 EXPERIMENTS = PROJECT / "experiments"
@@ -26,26 +27,10 @@ MEMORY = ROOT / "memory"
 MIB = 1 << 20
 CAP = 1024*MIB
 DURATION = 10800
-FILE_LIMIT = 16*MIB
-# At most four epoch pairs, seven trainer JSON views/log, one atomic replacement,
-# DB + rollback journal, source manifest + temp, run/migration locks, worker
-# measurement, job receipts and control metadata. Reserve 40 maximal files per job.
-JOB_BYTES = 40*(FILE_LIMIT+4096)
 
 
 def read(path):
     return json.loads(path.read_bytes())
-
-
-def size(root):
-    total = 0
-    for path in (root,*root.rglob("*")):
-        try:
-            record = path.lstat()
-        except FileNotFoundError:
-            continue  # Atomic replacement or SQLite journal removal during a live sample.
-        total += max(record.st_size,record.st_blocks*512)
-    return total
 
 
 def admission(state, boot, now, used, free, estimate):

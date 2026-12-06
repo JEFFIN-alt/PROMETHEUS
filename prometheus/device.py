@@ -1,5 +1,4 @@
 import re
-import torch
 from .hardware import discover_hardware
 
 
@@ -8,7 +7,9 @@ def validate_device(requested):
         raise ValueError("device must be auto, cpu, cuda, or cuda:<index>")
 
 
-def select_device(requested: str, capabilities=None) -> torch.device:
+def select_device(requested: str, capabilities=None) -> "torch.device":
+    import torch
+
     validate_device(requested)
     if requested == "cpu":
         return torch.device("cpu")

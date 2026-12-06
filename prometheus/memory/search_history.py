@@ -52,7 +52,8 @@ class SearchHistory:
                         CREATE TABLE campaign(id INTEGER PRIMARY KEY CHECK(id=1), boot TEXT NOT NULL,
                             start INTEGER NOT NULL, spec BLOB, state TEXT NOT NULL, ended INTEGER,
                             issued INTEGER NOT NULL, receipts INTEGER NOT NULL, chain TEXT NOT NULL,
-                            binding TEXT, generations INTEGER NOT NULL DEFAULT 0);
+                            binding TEXT, generations INTEGER NOT NULL DEFAULT 0,
+                            validation_start INTEGER, phase_receipt TEXT);
                         CREATE TABLE generation_intents(position INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL,
                             started INTEGER NOT NULL, deadline INTEGER NOT NULL, finished INTEGER,
                             candidate TEXT UNIQUE, receipt TEXT, reviewed INTEGER, elapsed_to_review INTEGER,
@@ -67,7 +68,7 @@ class SearchHistory:
                         CREATE UNIQUE INDEX single_dispatch ON proposals((1)) WHERE outcome IS NULL;
                     """)
                     with db:
-                        db.execute("INSERT INTO campaign VALUES(1,?,?,NULL,'INITIALIZING',NULL,0,0,'',NULL,0)",
+                        db.execute("INSERT INTO campaign(id,boot,start,state,issued,receipts,chain) VALUES(1,?,?,'INITIALIZING',0,0,'')",
                                    (boot(), start))
                     os.fsync(fd)
                 history = cls(db)
@@ -128,8 +129,50 @@ class SearchHistory:
         if row["state"] == "INITIALIZING":
             with self.db:
                 self.db.execute("UPDATE campaign SET spec=?,binding=?,state='ACTIVE' WHERE id=1", (raw, binding))
+                if "phase_budget" in spec:
+                    self.db.execute("UPDATE campaign SET phase_receipt=? WHERE id=1",
+                                    (self.phase_digest(binding, None),))
         elif row["spec"] != raw or row["binding"] != binding:
             raise SearchHold("HOLD: frozen search specification differs")
+
+    @staticmethod
+    def phase_digest(binding, started):
+        return hashlib.sha256(canonical([binding, "validation", started])).hexdigest()
+
+    @classmethod
+    def validation_start(cls, row):
+        started = row["validation_start"]
+        if row["phase_receipt"] != cls.phase_digest(row["binding"], started):
+            raise SearchHold("HOLD: damaged phase budget receipt")
+        return started
+
+    def enter_validation(self):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.campaign()
+            previous = self.validation_start(row)
+            if row["state"] != "ACTIVE" or self.pending():
+                raise SearchHold("HOLD: validation transition unavailable")
+            if previous is not None:
+                return previous
+            started = clock()
+            self.db.execute("UPDATE campaign SET validation_start=?,phase_receipt=? WHERE id=1",
+                            (started, self.phase_digest(row["binding"], started)))
+            return started
+
+    @classmethod
+    def check_phase(cls, row, spec, phase, deadline):
+        if "phase_budget" not in spec:
+            return
+        plan = spec["plan"]
+        switched = cls.validation_start(row)
+        end = row["start"] + plan["total_seconds"] * 10**9
+        reserve = plan["reserve_seconds"] * 10**9
+        if (phase == "validation") != (switched is not None):
+            raise SearchHold("HOLD: dispatch outside active budget phase")
+        cutoff = min(end, switched + reserve) if switched is not None else end - reserve
+        if deadline > cutoff:
+            raise SearchHold("HOLD: grant exceeds phase budget")
 
     def history(self):
         return [dict(r) for r in self.db.execute("SELECT * FROM proposals ORDER BY seq")]
@@ -158,6 +201,8 @@ class SearchHistory:
                 if (row["position"] != position or row["finished"] is None
                         or row["receipt"] != self.generation_receipt(row)):
                     raise SearchHold("HOLD: unresolved or damaged proposal generation")
+        if campaign["spec"] is not None and "phase_budget" in json.loads(campaign["spec"]):
+            self.validation_start(campaign)
 
     def generations(self):
         return list(self.db.execute("SELECT * FROM generation_intents ORDER BY position"))
@@ -177,6 +222,7 @@ class SearchHistory:
             self.db.execute("BEGIN IMMEDIATE")
             row = self.campaign()
             now = clock()
+            self.check_phase(row, json.loads(row["spec"]), "search", deadline)
             if (row["state"] != "ACTIVE" or position != row["generations"] or
                     self.pending() or now >= deadline):
                 raise SearchHold("HOLD: proposal generation not admitted")
@@ -223,6 +269,7 @@ class SearchHistory:
             campaign = self.campaign()
             if campaign["state"] != "ACTIVE" or self.pending():
                 raise SearchHold("HOLD: search cannot dispatch")
+            self.check_phase(campaign, json.loads(campaign["spec"]), phase, deadline)
             if json.loads(campaign["spec"]).get("version") == 2:
                 approved = self.db.execute("""SELECT 1 FROM generation_intents
                     WHERE candidate=? AND finished IS NOT NULL AND receipt IS NOT NULL""",
@@ -290,7 +337,18 @@ class SearchHistory:
                     if row["outcome"]["state"] == "COMPLETE":
                         validated.append(row["outcome"]["score"])
         validation_mean = mean(validated) if len(validated) == len(plan["validation_seeds"]) else None
-        return dict(status=campaign["state"], elapsed_ns=elapsed, evaluation_ns=costs,
+        phases = {}
+        if "phase_budget" in json.loads(campaign["spec"]):
+            switched = self.validation_start(campaign)
+            search_time = elapsed if switched is None else switched - campaign["start"]
+            search_budget = (plan["total_seconds"] - plan["reserve_seconds"]) * 10**9
+            reserve = plan["reserve_seconds"] * 10**9
+            validation_time = elapsed - search_time
+            validation_budget = min(reserve, max(0, plan["total_seconds"] * 10**9 - search_time))
+            phases["phase_elapsed_ns"] = dict(search=search_time, validation=validation_time)
+            phases["phase_remaining_ns"] = dict(search=max(0, search_budget - search_time),
+                                                validation=max(0, validation_budget - validation_time))
+        return dict(**phases, status=campaign["state"], elapsed_ns=elapsed, evaluation_ns=costs,
                     controller_and_idle_ns=elapsed-sum(costs.values()),
                     remaining_ns=max(0, plan["total_seconds"] * 10**9 - elapsed),
                     incumbent=incumbent, validation_mean=validation_mean, evaluations=rows)
