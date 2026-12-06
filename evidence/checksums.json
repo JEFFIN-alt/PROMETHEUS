@@ -1,0 +1,21 @@
+{
+  "external_archives": {
+    "PROMETHEUS_B0.tar.gz": "2797b0717259cdf1c17e746983473ee30e6430f2d21c2920cb7e47df39c4334e",
+    "PROMETHEUS_B1.tar.gz": "3da673050f610d30eaca5b559773f6dbfaa14f518b7fa70d469bdbbe379ba8b8"
+  },
+  "files": {
+    "experiment_a_replication.json": {
+      "bytes": 110580,
+      "sha256": "87e1a1a80429c953274aa91782235c5ae5ff2e281ab57e737e9ae73b4f3882fd"
+    },
+    "experiment_b0.json": {
+      "bytes": 36202,
+      "sha256": "1a8b002ee2d44421eaac8441575b664671d1e96a2f7d5c2822139bf95dd1f75a"
+    },
+    "experiment_b1.json": {
+      "bytes": 138852,
+      "sha256": "e544e62fbe74246525b30b62cc7dda82957a1beca22ca83bfdba676c9424e806"
+    }
+  },
+  "version": 1
+}
