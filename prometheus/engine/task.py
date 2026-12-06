@@ -99,4 +99,12 @@ class ImageClassification:
         return best is None or value < best
 
 
-TASKS = {"image_classification": ImageClassification}
+class AccuracyClassification(ImageClassification):
+    selection_metric = "accuracy"
+    selection_direction = "max"
+
+    def improved(self, value, best):
+        return best is None or value > best
+
+
+TASKS = {"image_classification": ImageClassification, "classification_accuracy": AccuracyClassification}

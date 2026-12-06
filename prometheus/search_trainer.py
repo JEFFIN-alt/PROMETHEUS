@@ -83,7 +83,8 @@ class TrainerObjective:
             dataset = dataset_record(data.source)
             for seed in pool_seeds:
                 split = split_record(dataset, {**data.split, "seed": seed}, cfg.validation_fraction)
-                seeds[str(seed)] = dict(dataset=dataset.digest, split=split.digest,
+                key = f"{pool}/{seed}" if seed in plan.seeds and seed in plan.validation_seeds else str(seed)
+                seeds[key] = dict(dataset=dataset.digest, split=split.digest,
                                         indices=data.split["split_sha256"])
         adapter = self.adapters(cfg)[cfg.dataset]
         adapter_path = component(PROJECT_ROOT, type(adapter))["module_path"]
@@ -139,7 +140,7 @@ class TrainerObjective:
         root = Path(request["root"]).absolute()
         cfg = self.config_for(request)
         context = request["context"]
-        data = context["seeds"][str(cfg.seed)]
+        data = context["seeds"].get(str(cfg.seed)) or context["seeds"][f"{cfg.dataset}/{cfg.seed}"]
         database = root / "memory.sqlite3"
         if not database.is_file():
             raise ValueError("Missing authoritative trainer store")
@@ -166,7 +167,11 @@ class TrainerObjective:
             raise ValueError("Committed checkpoint differs from search contract")
         score, = (m["value"] for m in intent["metrics"] if m["partition"] == "validation"
                   and m["metric"] == context["objective"]["metric"] and m["version"] == 1)
-        return score, dict(checkpoint=publication, **identity)
+        evidence = dict(checkpoint=publication, **identity)
+        if cfg.task == "classification_accuracy":
+            evidence["loss"], = (m["value"] for m in intent["metrics"] if m["partition"] == "validation"
+                                 and m["metric"] == cfg.task + ".loss" and m["version"] == 1)
+        return score, evidence
 
 
 class KaggleTrainerObjective(TrainerObjective):

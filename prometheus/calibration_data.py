@@ -73,7 +73,8 @@ class CalibrationFashion:
         pixels, targets = images[ids], labels[ids]
         meta = DatasetMetadata(config.dataset, 1, {"training_ids": canonical_digest(train),
             "validation_ids": canonical_digest(val), "source": [f[2] for f in FILES]}, InputSpec(1,28,28),
-            TargetSpec(CLASSIFICATION, FashionMNISTAdapter.CLASSES), len(ids), "official_training",
+            TargetSpec("classification_accuracy" if config.task == "classification_accuracy" else CLASSIFICATION,
+                       FashionMNISTAdapter.CLASSES), len(ids), "official_training",
             {"id":"uint8_to_unit_float32", "augmentation":None})
         return DatasetSource(Images(pixels, targets), meta, tuple(str(i) for i in ids),
                              ("training",)*len(train) + ("validation",)*len(val), (pixels, targets))

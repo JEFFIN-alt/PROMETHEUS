@@ -21,8 +21,8 @@ def schedule():
     return jobs
 
 
-def compare(a, b):
-    if a.keys() != b.keys() or len(a) != 8:
+def compare(a, b, panel_size=8):
+    if a.keys() != b.keys() or len(a) != panel_size:
         raise ValueError("Incomplete candidate panel")
     keys = sorted(a)
     def ranks(values):

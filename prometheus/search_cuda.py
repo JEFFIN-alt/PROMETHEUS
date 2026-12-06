@@ -140,6 +140,14 @@ def check_dispatch(request, root):
         seconds, reserve = plan.get("validation_trial_seconds", plan["trial_seconds"]), 0
         seeds = plan["validation_seeds"]
     cutoff = row["start"] + (plan["total_seconds"] - reserve) * 10**9
+    if "b0" in frozen:
+        from .b0 import bounds
+        index = row["seq"] - 1
+        jobs = frozen["b0"]
+        if (not 0 <= index < len(jobs) or row["seq"] != row["issued"]
+                or jobs[index] != [phase, row["candidate"], row["seed"]]):
+            raise SearchHold("HOLD: CUDA dispatch outside frozen B0 schedule")
+        cutoff, _ = bounds(jobs, index, row["start"])
     if (request["seed"] != row["seed"] or row["seed"] not in seeds or request["phase"] != phase
             or request["epochs"] != epochs or request["deadline"] != row["deadline"]
             or not 0 < row["deadline"] - row["started"] <= seconds * 10**9
@@ -172,6 +180,12 @@ def supervise(payload, request):
             remaining -= seeds.index(request["seed"]) + 1
         storage_reserve = validation_reserve(plan.get("validation_epochs") or plan["epochs"], remaining)
         storage_limit -= storage_reserve
+    if "b0" in frozen:
+        from .b0 import bounds
+        jobs = frozen["b0"]
+        _, storage_limit = bounds(jobs, issued-1, 0)
+        storage_reserve = sum(p == "validation" for p, _, _ in jobs[issued:]) * (80 << 20)
+        bounded = True
     with (file_ceiling() if bounded else nullcontext()):
         admit_resources(calibration)
         monitor = watchdog(calibration, root=outcome.parent, storage_limit=storage_limit,

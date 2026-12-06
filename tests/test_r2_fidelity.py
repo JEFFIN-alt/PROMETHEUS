@@ -63,7 +63,9 @@ def test_resume_remaining_validation_inside_reserve(tmp_path, monkeypatch):
     assert report["validation_mean"] is not None
 
 
-def test_calibrated_phases_publish_verified_cpu_checkpoints(tmp_path, monkeypatch):
+@pytest.mark.parametrize("task,metric,direction", [
+    ("image_classification", "loss", "min"), ("classification_accuracy", "accuracy", "max")])
+def test_calibrated_phases_publish_verified_cpu_checkpoints(tmp_path, monkeypatch, task, metric, direction):
     import torch
     from prometheus.engine.data import DatasetSource
     from prometheus.engine.metadata import DatasetMetadata, InputSpec, TargetSpec
@@ -76,20 +78,23 @@ def test_calibrated_phases_publish_verified_cpu_checkpoints(tmp_path, monkeypatc
             images = torch.arange(20, dtype=torch.float32).view(20, 1, 1, 1).expand(-1, 1, 8, 8)[ids] / 20
             labels = torch.arange(20)[ids] % 2
             metadata = DatasetMetadata(cfg.dataset, 1, {}, InputSpec(1, 8, 8),
-                TargetSpec("image_classification", ("zero", "one")), len(ids), "official_training", {})
+                TargetSpec(cfg.task, ("zero", "one")), len(ids), "official_training", {})
             return DatasetSource(torch.utils.data.TensorDataset(images, labels), metadata, tuple(map(str, ids)),
                                  ("training",)*count + ("validation",)*4, (images, labels))
 
     monkeypatch.setattr(search_trainer, "CalibrationFashion", LocalPool)
     monkeypatch.setattr(search, "supervise", inline)
-    plan = replace(PLAN, candidate_limit=1, validation_epochs=4)
+    plan = replace(PLAN, candidate_limit=1, validation_epochs=4, direction=direction)
     space = replace(SPACE, families=("linear",))
     objective = TrainerObjective(ExperimentConfig(dataset="a_quarter", device="cpu", image_size=8,
-        num_classes=2, num_workers=0, cpu_threads=1, batch_size=4), 101)
+        num_classes=2, num_workers=0, cpu_threads=1, batch_size=4, task=task), 101, metric)
     root = tmp_path / "phase"
     report = search.run_search(root, space, plan, objective)
     screening, validation = report["evaluations"]
     first, final = (row["outcome"]["evidence"] for row in (screening, validation))
+    if metric == "accuracy":
+        assert first["loss"] >= 0 and final["loss"] >= 0
+        assert all(0 <= row["outcome"]["score"] <= 1 for row in (screening, validation))
     assert first["dataset"] != final["dataset"] and first["split"] != final["split"]
     assert first["checkpoint"] != final["checkpoint"]
     assert search.run_search(root, space, plan, objective, resume=True) == report
