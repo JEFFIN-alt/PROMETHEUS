@@ -327,17 +327,35 @@ class SearchHistory:
         costs = {"search": 0, "validation": 0}
         validated = []
         incumbent = None
+        finalists = plan.get("finalists", 1)
+        confirm_seed = plan["validation_seeds"][1] if finalists == 2 else None
         for row in rows:
             del row["token"]
             if row["outcome"] is not None:
                 row["outcome"] = json.loads(row["outcome"])
                 costs[row["phase"]] += row["finished"] - row["started"]
                 if row["phase"] == "validation":
-                    incumbent = row["candidate"]
-                    if row["outcome"]["state"] == "COMPLETE":
-                        validated.append(row["outcome"]["score"])
-        validation_mean = mean(validated) if len(validated) == len(plan["validation_seeds"]) else None
+                    if finalists == 1:
+                        incumbent = row["candidate"]
+                        if row["outcome"]["state"] == "COMPLETE":
+                            validated.append(row["outcome"]["score"])
+                    elif row["seed"] == confirm_seed:
+                        incumbent = row["candidate"]
+                        if row["outcome"]["state"] == "COMPLETE":
+                            validated.append(row["outcome"]["score"])
+        expected_val = 1 if finalists == 2 else len(plan["validation_seeds"])
+        validation_mean = mean(validated) if len(validated) == expected_val else None
         phases = {}
+        if finalists == 2:
+            methods = []
+            for intent in self.generations():
+                if intent["candidate"] is None:
+                    continue
+                trace = json.loads(intent["sampler_trace"]) if intent["sampler_trace"] else []
+                last = trace[-1] if trace else {}
+                methods.append(dict(candidate=intent["candidate"], method=last.get("method", "random"),
+                                    completed_before_ask=last.get("completed_before_ask")))
+            phases["proposal_methods"] = methods
         if "phase_budget" in json.loads(campaign["spec"]):
             switched = self.validation_start(campaign)
             search_time = elapsed if switched is None else switched - campaign["start"]

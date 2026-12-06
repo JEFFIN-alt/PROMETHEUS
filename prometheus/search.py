@@ -37,16 +37,24 @@ class Plan:
     validation_epochs: int | None = None
     validation_trial_seconds: int | None = None
     storage_limit_bytes: int | None = None
+    finalists: int = 1
+    output_limit_bytes: int | None = None
 
     def __post_init__(self):
         seeds = (*self.seeds, *self.validation_seeds)
+        required_val = (3 if self.finalists == 2 else len(self.validation_seeds)) * self.seconds_for("validation")
         if (not self.seeds or not self.validation_seeds or len(set(seeds)) != len(seeds)
                 or any(type(s) is not int or not 0 <= s < 2**32 for s in (*seeds, self.search_seed))
                 or not all(map(positive, (self.epochs, self.total_seconds, self.trial_seconds,
                                           self.reserve_seconds, self.candidate_limit)))
                 or any(value is not None and not positive(value)
                        for value in (self.validation_epochs, self.validation_trial_seconds, self.storage_limit_bytes))
-                or self.reserve_seconds < len(self.validation_seeds) * self.seconds_for("validation")
+                or type(self.finalists) is not int or self.finalists not in (1, 2)
+                or (self.output_limit_bytes is not None and
+                    (not positive(self.output_limit_bytes) or self.storage_limit_bytes is None
+                     or self.output_limit_bytes > self.storage_limit_bytes or self.finalists != 2))
+                or (self.finalists == 2 and len(self.validation_seeds) != 2)
+                or self.reserve_seconds < required_val
                 or self.reserve_seconds >= self.total_seconds or self.direction not in ("min", "max")):
             raise ValueError("Invalid seed, fidelity, direction or shared time budget")
 
@@ -208,8 +216,9 @@ def file_ceiling():
 
 
 def validation_storage_reserve(plan, remaining=None):
-    return validation_reserve(plan.validation_epochs or plan.epochs,
-                              len(plan.validation_seeds) if remaining is None else remaining)
+    if remaining is None:
+        remaining = 3 if plan.finalists == 2 else len(plan.validation_seeds)
+    return validation_reserve(plan.validation_epochs or plan.epochs, remaining)
 
 
 def has_storage(root, limit, epochs, external_receipts, *, reserve=0):
@@ -224,12 +233,15 @@ def admit_storage(root, limit, epochs, external_receipts, *, reserve=0):
         raise SearchHold("HOLD: insufficient campaign storage grant")
 
 
-def run_search(root, space, plan, objective: Objective, *, resume=False, strategy_factory=SeededRandom):
+def run_search(root, space, plan, objective: Objective, *, resume=False, strategy_factory=SeededRandom,
+               arm_start=None, campaign_deadline=None):
     """Create a fresh search directory, or explicitly reopen its original budget."""
     bounded = plan.storage_limit_bytes is not None
     with (file_ceiling() if bounded else nullcontext()), SearchHistory.open(
-            root, resume=resume, started=_cli_start, defer_receipts=True) as ledger:
+            root, resume=resume, started=_cli_start if arm_start is None else arm_start, defer_receipts=True) as ledger:
         campaign = ledger.campaign()
+        if arm_start is not None and campaign["start"] != arm_start:
+            raise SearchHold("HOLD: arm origin differs from campaign authorization")
         seconds = plan.total_seconds
         if resume:
             frozen = json.loads(campaign["spec"])
@@ -241,7 +253,8 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
                     or plan.validation_epochs != frozen_plan.get("validation_epochs")
                     or plan.validation_trial_seconds != frozen_plan.get("validation_trial_seconds")
                     or list(plan.seeds) != frozen_plan["seeds"]
-                    or list(plan.validation_seeds) != frozen_plan["validation_seeds"]):
+                    or list(plan.validation_seeds) != frozen_plan["validation_seeds"]
+                    or plan.finalists != frozen_plan.get("finalists", 1)):
                 raise SearchHold("HOLD: frozen search budget differs")
             if plan.storage_limit_bytes != frozen_plan.get("storage_limit_bytes"):
                 raise SearchHold("HOLD: frozen storage budget differs")
@@ -254,6 +267,8 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
         validation_end = min(end, switched + plan.reserve_seconds * 10**9) if switched is not None else end
         # An explicit terminal readback has a fresh inspection timeout and no dispatch authority.
         setup_end = clock() + seconds * 10**9 if terminal else search_end
+        if terminal and campaign_deadline is not None:
+            setup_end = min(setup_end, campaign_deadline)
         try:
             if switched is not None and not terminal:
                 setup_end = validation_end
@@ -287,7 +302,8 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
                 spec = dict(version=1, strategy=strategy.specification(),
                             candidates=candidates, space=dict(version=space.version, shape=space.shape,
                                 classes=space.classes, max_parameters=space.max_parameters), objective=context,
-                            plan={key: value for key, value in asdict(plan).items() if value is not None},
+                            plan={key: value for key, value in asdict(plan).items()
+                                  if value is not None and not (key == "finalists" and value == 1)},
                             pruning=False)
                 if "generations" in campaign.keys():
                     spec.update(version=2, strategy_adapter=[type(strategy).__module__, type(strategy).__qualname__])
@@ -333,7 +349,7 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
         if ledger.campaign()["state"] != "ACTIVE":
             return ledger.summary()
 
-        def evaluate(phase, key, seed, cutoff):
+        def evaluate(phase, key, seed, cutoff, *, remaining_validation=None):
             prior = past.get((phase, key, seed))
             if prior is not None:
                 return prior
@@ -348,15 +364,24 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
             evaluation = request["evaluation"]
             if bounded:
                 receipts = (ledger.campaign()["issued"] + 1) if context.get("execution", {}).get("device") == "cuda" else 0
-                remaining = len(plan.validation_seeds)
-                if phase == "validation":
-                    remaining -= plan.validation_seeds.index(seed) + 1
+                if remaining_validation is not None:
+                    remaining = remaining_validation
+                elif phase == "validation":
+                    remaining = len(plan.validation_seeds) - (plan.validation_seeds.index(seed) + 1)
+                else:
+                    remaining = None
                 reserve = validation_storage_reserve(plan, remaining)
                 request["storage_ceiling"] = limit - reserve - receipts * RECEIPT_BYTES
+                if plan.output_limit_bytes is not None:
+                    held = (3 if remaining is None else remaining) * (32 << 20)
+                    request["storage_ceiling"] = min(request["storage_ceiling"],
+                        plan.output_limit_bytes - held - receipts * RECEIPT_BYTES)
                 request["storage_reserve"] = reserve
                 try:
                     with controller_deadline(deadline):
                         admit_storage(root, limit, request["epochs"], receipts, reserve=reserve)
+                        if plan.output_limit_bytes is not None:
+                            check_storage_ceiling(request)
                 except (OSError, SearchHold, TimeoutError):
                     ledger.stop("HOLD")
                     raise
@@ -474,32 +499,73 @@ def run_search(root, space, plan, objective: Objective, *, resume=False, strateg
             reason = "STORAGE_BUDGET"
         else:
             reason = "SEARCH_BUDGET"
-        if scores:
+        if 0 < len(scores) < plan.finalists:
+            reason += "/INSUFFICIENT_FINALISTS"
+        elif scores:
             sign = 1 if plan.direction == "min" else -1
-            incumbent = min(scores, key=lambda key: (sign * scores[key], key))
-            if any(key != incumbent for phase, key, seed in past if phase == "validation"):
-                ledger.stop("HOLD")
-                raise SearchHold("HOLD: recorded incumbent differs from replay")
+            finalists = sorted(scores, key=lambda key: (sign * scores[key], key))[:plan.finalists]
+            if plan.finalists == 1:
+                if any(key != finalists[0] for phase, key, seed in past if phase == "validation"):
+                    ledger.stop("HOLD")
+                    raise SearchHold("HOLD: recorded incumbent differs from replay")
+            else:
+                select_seed, confirm_seed = plan.validation_seeds
+                if any(key not in finalists for phase, key, seed in past
+                       if phase == "validation" and seed == select_seed):
+                    ledger.stop("HOLD")
+                    raise SearchHold("HOLD: recorded finalist differs from replay")
             if not validating and (bounded or clock() + plan.seconds_for("validation") * 10**9 <= end):
                 try:
                     with controller_deadline(search_end):
-                        for seed in plan.seeds:
-                            key = "search", incumbent, seed
-                            objective.verify(dispatches[key], past[key])
+                        for candidate in finalists:
+                            for seed in plan.seeds:
+                                key = "search", candidate, seed
+                                objective.verify(dispatches[key], past[key])
                 except Exception:
                     ledger.stop("HOLD")
                     raise
-            for seed in plan.validation_seeds:
-                if bounded and switched is None:
-                    switched = ledger.enter_validation()
-                    validation_end = min(end, switched + plan.reserve_seconds * 10**9)
-                result = evaluate("validation", incumbent, seed, validation_end)
-                if result is None:
-                    reason += "/VALIDATION_BUDGET"
-                    break
-                if result["state"] != "COMPLETE":
-                    reason += "/VALIDATION_FAILED"
-                    break
+            if plan.finalists == 1:
+                incumbent = finalists[0]
+                for seed in plan.validation_seeds:
+                    if bounded and switched is None:
+                        switched = ledger.enter_validation()
+                        validation_end = min(end, switched + plan.reserve_seconds * 10**9)
+                    result = evaluate("validation", incumbent, seed, validation_end)
+                    if result is None:
+                        reason += "/VALIDATION_BUDGET"
+                        break
+                    if result["state"] != "COMPLETE":
+                        reason += "/VALIDATION_FAILED"
+                        break
+            else:
+                select_seed, confirm_seed = plan.validation_seeds
+                selection_scores = {}
+                for idx, candidate in enumerate(finalists):
+                    if bounded and switched is None:
+                        switched = ledger.enter_validation()
+                        validation_end = min(end, switched + plan.reserve_seconds * 10**9)
+                    result = evaluate("validation", candidate, select_seed, validation_end,
+                                      remaining_validation=len(finalists) - idx)
+                    if result is None:
+                        reason += "/VALIDATION_BUDGET"
+                        break
+                    if result["state"] == "COMPLETE":
+                        selection_scores[candidate] = result["score"]
+                else:
+                    if len(selection_scores) != plan.finalists:
+                        reason += "/VALIDATION_FAILED"
+                    else:
+                        winner = min(selection_scores, key=lambda k: (sign * selection_scores[k], k))
+                        if any(k != winner for phase, k, s in past
+                               if phase == "validation" and s == confirm_seed):
+                            ledger.stop("HOLD")
+                            raise SearchHold("HOLD: recorded confirmation winner differs from replay")
+                        result = evaluate("validation", winner, confirm_seed, validation_end,
+                                          remaining_validation=0)
+                        if result is None:
+                            reason += "/VALIDATION_BUDGET"
+                        elif result["state"] != "COMPLETE":
+                            reason += "/VALIDATION_FAILED"
         else:
             reason += "/NO_INCUMBENT"
         ledger.stop(reason)

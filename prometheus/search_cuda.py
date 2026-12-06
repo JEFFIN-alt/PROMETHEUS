@@ -127,6 +127,9 @@ def check_dispatch(request, root):
             if campaign["state"] == "ACTIVE":
                 SearchHistory(db).bind(frozen)
             SearchHistory.check_phase(campaign, frozen, row["phase"], row["deadline"])
+            val_issued = db.execute("SELECT COUNT(*) FROM proposals WHERE phase='validation'").fetchone()[0]
+        else:
+            val_issued = 0
     if row is None or row["state"] != "ACTIVE" or row["boot"] != scope.boot() or row["outcome"] is not None:
         raise SearchHold("HOLD: CUDA dispatch has no active ledger grant")
     frozen = json.loads(row["spec"])
@@ -154,7 +157,7 @@ def check_dispatch(request, root):
             or row["deadline"] > cutoff or request["context"] != frozen["objective"]
             or request["candidate"] != frozen["candidates"][row["candidate"]]):
         raise SearchHold("HOLD: CUDA request differs from its frozen ledger grant")
-    return frozen, row["issued"]
+    return frozen, row["issued"], val_issued
 
 
 def supervise(payload, request):
@@ -168,18 +171,28 @@ def supervise(payload, request):
     start = scope.clock()
     if start >= request["deadline"] or os.path.lexists(outcome):
         raise SearchHold("HOLD: expired or repeated CUDA dispatch")
-    frozen, issued = check_dispatch(request, outcome.parent)
+    frozen, issued, val_issued = check_dispatch(request, outcome.parent)
     bounded = "phase_budget" in frozen
     storage_limit = frozen["plan"].get("storage_limit_bytes") if bounded else None
     storage_reserve = 0
     if bounded:
         plan = frozen["plan"]
         seeds = plan["validation_seeds"]
-        remaining = len(seeds)
-        if request["phase"] == "validation":
-            remaining -= seeds.index(request["seed"]) + 1
+        if plan.get("finalists", 1) == 2:
+            if request["phase"] == "search":
+                remaining = 3
+            elif request["seed"] == seeds[1]:
+                remaining = 0
+            else:
+                remaining = max(1, 3 - val_issued)
+        else:
+            remaining = len(seeds)
+            if request["phase"] == "validation":
+                remaining -= seeds.index(request["seed"]) + 1
         storage_reserve = validation_reserve(plan.get("validation_epochs") or plan["epochs"], remaining)
         storage_limit -= storage_reserve
+        if plan.get("output_limit_bytes") is not None:
+            storage_limit = min(storage_limit, plan["output_limit_bytes"] - remaining * (32 << 20))
     if "b0" in frozen:
         from .b0 import bounds
         jobs = frozen["b0"]
