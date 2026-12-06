@@ -7,8 +7,9 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 @pytest.fixture(autouse=True)
 def small_cpu_thread_pool():
+    from prometheus.hardware import default_cpu_threads
     original = torch.get_num_threads()
-    torch.set_num_threads(4)
+    torch.set_num_threads(default_cpu_threads())
     yield
     torch.set_num_threads(original)
 

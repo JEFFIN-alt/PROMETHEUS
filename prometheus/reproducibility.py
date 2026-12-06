@@ -5,6 +5,7 @@ import os
 import random
 import numpy as np
 import torch
+from .hardware import default_cpu_threads
 
 
 def canonical_digest(value) -> str:
@@ -12,7 +13,9 @@ def canonical_digest(value) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def seed_everything(seed: int, cpu_threads: int = 4, *, cpu_only=False):
+def seed_everything(seed: int, cpu_threads: int | None = None, *, cpu_only=False):
+    if cpu_threads is None:
+        cpu_threads = default_cpu_threads()
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     random.seed(seed)
     np.random.seed(seed)

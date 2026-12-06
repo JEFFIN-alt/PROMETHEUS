@@ -7,10 +7,12 @@ name = "prometheus-research"
 version = "0.1.0"
 description = "Hardware-aware model research: Victus Edition"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
-  "torch==2.7.1+cu128",
-  "torchvision==0.22.1+cu128",
+  "torch==2.7.1",
+  "torchvision==0.22.1",
   "numpy>=2.0,<3",
   "psutil>=7,<8",
 ]

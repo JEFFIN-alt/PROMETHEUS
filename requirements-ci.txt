@@ -1,0 +1,9 @@
+--index-url https://download.pytorch.org/whl/cpu
+--extra-index-url https://pypi.org/simple
+torch==2.7.1+cpu
+torchvision==0.22.1+cpu
+numpy==2.5.4
+pillow==13.0.0
+psutil==7.2.2
+pytest==9.2.0
+optuna==5.1.0
